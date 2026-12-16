@@ -181,9 +181,12 @@ PY
         *) days="$1"; shift ;;
       esac
     done
-    python3 - "$STATS_FILE" "$POOL_FILE" "$ROUTER_CFG" "$days" <<'PY'
+    python3 - "$STATS_FILE" "$POOL_FILE" "$ROUTER_CFG" "$days" "$BASE_DIR" <<'PY'
 import json, os, sys, time
 from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[5]) / "core"))
+from auto_heal import summarize_watchdog_telemetry
+from platform_utils import pid_alive
 
 stats_file = Path(sys.argv[1])
 pool_file = Path(sys.argv[2])
@@ -231,20 +234,16 @@ if pool_file.is_file():
             if e.get("mount_dir"):
                 mset.add(e["mount_dir"])
             pid = int(e.get("busy_pid") or 0)
-            alive = False
-            if e.get("status") == "busy" and pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    alive = True
-                except OSError:
-                    alive = False
-            if alive:
+            if e.get("status") == "busy" and pid_alive(pid):
                 busy += 1
             else:
                 idle += 1
         mounts = sorted(mset)
     except Exception:
         pass
+
+wd = summarize_watchdog_telemetry(days=days)
+cg = wd.get("cache_guard") or {}
 
 win = f"近 {int(days)} 天" if days > 0 else "全部历史"
 print("┌──────────────────────────────────────────────────────────┐")
@@ -253,6 +252,8 @@ print("├───────────────────────�
 print(f"│  分流模式     : {mode:<40} │")
 print(f"│  GA 并发槽位  : 空闲 {idle} / 运行 {busy} / 总计 {idle + busy:<18} │")
 print(f"│  GA 累计接单  : {total} 单（成功 {len(ok_rows)} / 成功率 {rate:.1f}%）")
+print(f"│  Watchdog闭环 : 触发 {wd['triggers_total']} / 命中 {wd['triggers_dispatched']} / 漏跑 {wd['triggers_missed']}（命中率 {wd['dispatch_hit_rate_pct']:.1f}%）")
+print(f"│  自愈与清缓存 : 自愈 {wd['auto_heal_effective']}/{wd['auto_heal_runs']} 次 ｜ 释放纯缓存 {cg.get('files_freed', 0):,} 文件 (~{cg.get('mb_freed', 0)} MB)")
 print(f"│  异步 / 重挡  : 异步并发 {async_cnt} 单 ｜ [重]思考档 {heavy_cnt} 单")
 print(f"│  后台总算力   : {dur_sec:.1f} 秒（{dur_sec/60.0:.1f} 分钟）")
 print(f"│  估算省流额度 : ~{saved:,} Tokens（从反重力主会话卸载）")
@@ -266,6 +267,16 @@ if rows:
         tag = "[重]" if r.get("heavy") else "[快]"
         print(f"  {flag} {r.get('iso','')} {tag} {r.get('label','')} ({r.get('duration_sec',0)}s, ~{r.get('saved_tokens_est',0):,} tok)")
 PY
+    ;;
+  clean-cache)
+    exec python3 "$BASE_DIR/core/cache_cleaner.py" "$@"
+    ;;
+  heal)
+    exec python3 "$BASE_DIR/core/auto_heal.py" "$@"
+    ;;
+  connect)
+    target_dir="${1:-$(pwd)}"
+    exec "$GA_CLI" connect-folder --dir "$target_dir"
     ;;
   pool)
     count=""
@@ -313,12 +324,15 @@ PY
   ag-turbo smoke [--fix] [--live] [--json]     跨平台冒烟自检与自动修复（--live 真机端到端校验）
   ag-turbo update [--live] [--no-smoke]        拉取最新版本、无损重装并自动跑冒烟测试
   ag-turbo check-update [--json]               检测 GitHub 是否有新版本
-  ag-turbo stats [--days 7]                    打印双核省流战报卡片
+  ag-turbo stats [--days 7]                    打印双核省流战报卡片（含 Watchdog 漏跑与缓存自愈）
+  ag-turbo clean-cache [--dry-run] [--dir <P>] 按最久未动自动清理纯缓存（防 GA 100,000 文件备份弹窗）
+  ag-turbo heal [--force-cache] [--unpause]    一键自愈死进程槽位锁、备份超限弹窗与陈旧缓存
   ag-turbo mode [aggressive|balanced|off]      查看/切换自动分流灵敏度（秒生效）
   ag-turbo lang [zh|en]                        查看/切换左侧会话栏中英文模式
   ag-turbo list [--group] [--all]              查看左侧全部会话状态与统计
   ag-turbo set <id|self> <status> <title>      更新会话状态与标题（多阶段默认防误覆盖）
   ag-turbo stage <id|self> <status> <stage>    同窗口切新任务时追加阶段简称（A | B | C）
+  ag-turbo connect [工作目录]                   关联顶层工作目录供自动分流与槽位复用
   ag-turbo pool [4] [--dir <父目录>]           查看或预热 GA 后台并发槽位池
 EOF
     ;;

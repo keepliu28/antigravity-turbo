@@ -64,7 +64,7 @@ flowchart LR
 | **Sidebar Organization** | None | **Bilingual Multi-Stage Kanban (`conv-cli`)**: automatic status icons + chronological stage breadcrumbs (`Task A \| Task B \| Task C`) so switching tasks mid-chat never wipes earlier topics; switch EN/ZH in one sentence |
 | **Antigravity Rules** | Minimal dispatch snippet | **Modular Curated Boost Rules** injected inside fenced markers (never overwrites your rules, automatic `.bak` backups) |
 | **Onboarding & Updates** | 4 manual terminal steps | **One-Sentence AI Installer + Silent Update Reminder + Self-Healing Smoke Test**: `INSTALL_BY_AI.md`, 24h non-blocking version alerts, `ag-turbo update`, and `ag-turbo smoke --fix/--live` to auto-diagnose & fix macOS/Windows quirks |
-| **Telemetry** | Raw task log | **Dual-Core Savings Card (`ag-turbo stats`)**: completed GA jobs, compute minutes, estimated Antigravity tokens saved |
+| **Telemetry & Watchdog** | Raw task log | **Closed-Loop Watchdog + Auto Cache Guard (`ag-turbo stats` / `clean-cache` / `heal`)**: detects `PreInvocation` triggers vs. actual GA dispatches (`Stop` hook reconciliation + code-13 staggered retry), auto-dismisses 100k-file backup cards, and prunes oldest inactive pure caches (`node_modules`, `.next`, `__pycache__`) before hitting Gemini App's 100,000-file backup limit |
 
 ---
 

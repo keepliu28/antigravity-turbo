@@ -9,24 +9,96 @@ node "$REPO_DIR/plugin/ga-auto-router/test.mjs"
 echo "=== 2. conv-cli 中英双语看板单元测试 ==="
 node "$REPO_DIR/tools/conv-cli/test.mjs"
 
-echo "=== 3. mcp_server.py v2.0 异步双核协议测试 ==="
-python3 - "$REPO_DIR/core/mcp_server.py" <<'PY'
+echo "=== 3. cache_cleaner 按时间自动清缓存 + mcp_server v2.3 闭环自愈重试测试 ==="
+python3 - "$REPO_DIR/core/mcp_server.py" "$REPO_DIR" <<'PY'
 import json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 mcp_server = sys.argv[1]
+repo_dir = Path(sys.argv[2])
+sys.path.insert(0, str(repo_dir / "core"))
+import cache_cleaner, auto_heal
+
+# 3a. Verify oldest-first cache_cleaner protects active project, .venv, and user files
+with tempfile.TemporaryDirectory() as ctd:
+    mount = Path(ctd)
+    old_proj = mount / "old-app"
+    (old_proj / "node_modules" / "pkg").mkdir(parents=True)
+    (old_proj / "package.json").write_text("{}", encoding="utf-8")
+    (old_proj / "src.txt").write_text("keep", encoding="utf-8")
+    for i in range(60):
+        (old_proj / "node_modules" / "pkg" / f"f{i}.js").write_text("1", encoding="utf-8")
+    old_ts = time.time() - 12 * 86400
+    for p in [old_proj, *old_proj.rglob("*")]:
+        os.utime(p, (old_ts, old_ts))
+
+    active_proj = mount / "active-app"
+    (active_proj / "node_modules" / "pkg").mkdir(parents=True)
+    (active_proj / "package.json").write_text("{}", encoding="utf-8")
+    for i in range(60):
+        (active_proj / "node_modules" / "pkg" / f"a{i}.js").write_text("1", encoding="utf-8")
+
+    venv_dir = mount / "py-app" / ".venv" / "__pycache__"
+    venv_dir.mkdir(parents=True)
+    for i in range(55):
+        (venv_dir / f"v{i}.pyc").write_text("1", encoding="utf-8")
+
+    st_dir = mount / ".state"
+    cres = cache_cleaner.ensure_mount_under_limit(
+        active_proj,
+        active_dir=active_proj,
+        mount_override=mount,
+        high_water=120,
+        low_water=115,
+        check_processes=False,
+        state_dir=st_dir,
+    )
+    assert cres["action"] == "pruned", cres
+    assert not (old_proj / "node_modules").exists(), "Old node_modules should be pruned"
+    assert (old_proj / "src.txt").is_file(), "User source file must never be touched"
+    assert (active_proj / "node_modules").is_dir(), "Active workspace node_modules must be protected"
+    assert venv_dir.is_dir(), ".venv internal __pycache__ must be protected"
+
+    # 3b. Verify auto_heal.reap_stale_pool_state resets last_outcome cleanly (no poison strings) & bridge_roots.json works
+    pool_json = st_dir / "conv_pool.json"
+    pool_json.write_text(json.dumps({
+        "conversations": {
+            "c1": {"mount_dir": str(mount), "status": "busy", "busy_pid": 99999991, "task_id": "t1", "last_outcome": "running", "last_done": False},
+            "c2": {"mount_dir": str(mount), "status": "idle", "busy_pid": 0, "last_used_ts": 100.0, "last_outcome": "needs_attention", "last_done": False},
+        }
+    }), encoding="utf-8")
+    reaped = auto_heal.reap_stale_pool_state(st_dir)
+    assert reaped["reaped_leases"] == 1 and reaped["cleared_attention"] == 1, reaped
+    healed_pool = json.loads(pool_json.read_text(encoding="utf-8"))["conversations"]
+    assert healed_pool["c1"]["status"] == "idle" and healed_pool["c1"]["last_outcome"] == "" and healed_pool["c1"]["task_id"] == ""
+    assert healed_pool["c2"]["last_outcome"] == "" and healed_pool["c2"]["last_done"] is None
+
+    st_bridge = mount / ".state-bridge"
+    st_bridge.mkdir(parents=True)
+    (st_bridge / "bridge_roots.json").write_text(json.dumps({"roots": [str(mount)]}), encoding="utf-8")
+    assert cache_cleaner.resolve_mount_for_dir(active_proj, state_dir=st_bridge) == mount.resolve() or cache_cleaner.resolve_mount_for_dir(active_proj, state_dir=st_bridge) == mount
+
 with tempfile.TemporaryDirectory() as td:
     td_path = Path(td)
     fake_cli = td_path / "fake-gemini-app-run"
     result_file = td_path / "result.md"
     stats_file = td_path / "stats.jsonl"
     state_dir = td_path / "state"
+    attempt_flag = td_path / "first_code13.flag"
     fake_cli.write_text(f"""#!/usr/bin/env python3
 import sys, time
 from pathlib import Path
+if "dismiss-backup-prompt" in sys.argv:
+    print('{{"ok":true,"backup_skipped":true}}')
+    sys.exit(0)
+flag = Path("{attempt_flag}")
+if not flag.exists():
+    flag.write_text("1", encoding="utf-8")
+    sys.stderr.write("派发失败（退出码 13）：模拟并发槽位繁忙\\n")
+    sys.exit(13)
 brief_idx = sys.argv.index("--brief") + 1
 brief_text = Path(sys.argv[brief_idx]).read_text(encoding="utf-8")
-time.sleep(0.2)
+time.sleep(0.1)
 Path("{result_file}").write_text("状态: ok\\n结果: " + brief_text.splitlines()[0] + "\\nDONE\\n", encoding="utf-8")
 print("{result_file}")
 """, encoding="utf-8")
@@ -44,10 +116,9 @@ print("{result_file}")
         return json.loads(proc.stdout.readline())
 
     tools = [t["name"] for t in rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
-    assert set(["dispatch", "dispatch_async", "collect", "followup", "status", "stats"]).issubset(tools), tools
+    assert set(["dispatch", "dispatch_async", "collect", "followup", "status", "stats", "heal"]).issubset(tools), tools
 
     t0 = time.monotonic()
-    # Verify .ga-brain auto-discovery + profile pointer injection (v2.1)
     brain_dir = td_path / ".ga-brain"
     brain_dir.mkdir(parents=True, exist_ok=True)
     (brain_dir / "TASTE-IMAGE.md").write_text("# Test Taste\n", encoding="utf-8")
@@ -62,19 +133,25 @@ print("{result_file}")
     ms = (time.monotonic() - t0) * 1000
     d2 = json.loads(r2["result"]["content"][0]["text"])
     assert d2["status"] == "running" and d2["profile"] == "image" and ms < 1000, (d2, ms)
+    assert (state_dir / "last_dispatch.json").is_file(), "Dispatch receipt missing"
 
     d3 = json.loads(rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-        "name": "collect", "arguments": {"job_id": d2["job_id"], "wait_sec": 5}
+        "name": "collect", "arguments": {"job_id": d2["job_id"], "wait_sec": 12}
     }})["result"]["content"][0]["text"])
-    assert d3["status"] == "done" and "[重] [GA共享外脑·profile=image]" in d3["result"], d3
+    assert d3["status"] == "done" and d3["retries"] == 1 and "[重] [GA共享外脑·profile=image]" in d3["result"], d3
 
     d4 = json.loads(rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
         "name": "stats", "arguments": {"days": 7}
     }})["result"]["content"][0]["text"])
-    assert d4["ga_jobs_total"] == 1 and d4["ga_jobs_ok"] == 1 and d4["heavy_tier_jobs"] == 1, d4
+    assert d4["ga_jobs_total"] == 1 and d4["ga_jobs_ok"] == 1 and "watchdog" in d4 and "cache_guard" in d4, d4
+
+    d5 = json.loads(rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+        "name": "heal", "arguments": {"dir": str(sub_dir)}
+    }})["result"]["content"][0]["text"])
+    assert "duration_ms" in d5, d5
 
     proc.terminate()
-    print(f"ALL MCP V2 TESTS PASSED! dispatch_async={ms:.1f}ms")
+    print(f"ALL CACHE_CLEANER + MCP V2.3 RETRY/WATCHDOG TESTS PASSED! dispatch_async={ms:.1f}ms")
 PY
 
 echo "=== 4. 沙盒安装 → 幂等重装 → 无痕卸载往返验证 ==="
@@ -122,7 +199,10 @@ PY
 # 验证 ag-turbo CLI 在沙盒中正常切换语言、模式、版本检查与冒烟自愈
 HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" lang en | grep -q "en (English)"
 HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" mode balanced | grep -q "balanced"
-HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" stats | grep -q "Antigravity Turbo"
+HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" stats | grep -q "Watchdog闭环"
+HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" clean-cache --dry-run --dir "$TMP_HOME" | grep -q "挂载目录缓存巡检"
+HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" heal --dir "$TMP_HOME" | grep -q "自动自愈完成"
+printf '%s' '{"hookEventName":"Stop"}' | "$TMP_HOME/.gemini/config/plugins/ga-auto-router/hook.sh" Stop | grep -q '"decision":"allow"'
 HOME="$TMP_HOME" "$TMP_HOME/.local/bin/ag-turbo" check-update --offline --json | grep -q '"local_version"'
 
 # 故意制造防套娃冲突目录 + 缺失 .ga-brain，验证 ag-turbo smoke --fix 自动自愈
@@ -172,11 +252,30 @@ patterns = [
 ]
 
 hits = []
-for p in repo.rglob("*"):
+candidates = []
+try:
+    import subprocess as _sp
+    ls_out = _sp.check_output(
+        ["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        stderr=_sp.DEVNULL,
+    )
+    for raw_rel in ls_out.decode("utf-8", errors="replace").split("\0"):
+        if raw_rel:
+            candidates.append(repo / raw_rel)
+except Exception:
+    candidates = list(repo.rglob("*"))
+
+for p in candidates:
     if not p.is_file():
         continue
     rel = p.relative_to(repo).as_posix()
-    if rel.startswith(".git/") or rel in ("tests/run_all.sh", "tests/run_all.ps1"):
+    if (
+        rel.startswith(".git/")
+        or rel.startswith(".gemini-task/")
+        or "/__pycache__/" in f"/{rel}"
+        or "/node_modules/" in f"/{rel}"
+        or rel in ("tests/run_all.sh", "tests/run_all.ps1")
+    ):
         continue
     try:
         text = p.read_text(encoding="utf-8")

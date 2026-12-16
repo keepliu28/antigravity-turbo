@@ -1,6 +1,8 @@
 @echo off
 setlocal
 set "SCRIPT_DIR=%~dp0"
+set "EVENT=%~1"
+if "%EVENT%"=="" set "EVENT=PreInvocation"
 set "NODE_BIN="
 
 for %%P in (
@@ -17,14 +19,16 @@ if not defined NODE_BIN (
   )
 )
 
-if not defined NODE_BIN (
-  echo {"injectSteps":[]}
-  exit /b 0
-)
+if not defined NODE_BIN goto :fallback
 
 "%NODE_BIN%" "%SCRIPT_DIR%hook.mjs" %*
-if errorlevel 1 (
+if errorlevel 1 goto :fallback
+exit /b 0
+
+:fallback
+if /I "%EVENT%"=="Stop" (
+  echo {"decision":"allow"}
+) else (
   echo {"injectSteps":[]}
-  exit /b 0
 )
 exit /b 0

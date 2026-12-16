@@ -198,6 +198,7 @@ print(f"已切换双核分流模式：{next_mode} — {labels[next_mode]}（即�
 import json, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[5]) / "core"))
+from auto_heal import summarize_watchdog_telemetry
 from platform_utils import pid_alive
 
 stats_file = Path(sys.argv[1])
@@ -251,6 +252,9 @@ if pool_file.is_file():
     except Exception:
         pass
 
+wd = summarize_watchdog_telemetry(days=days)
+cg = wd.get("cache_guard") or {}
+
 win = f"近 {int(days)} 天" if days > 0 else "全部历史"
 print("+----------------------------------------------------------+")
 print(f"|  Antigravity Turbo · 双核算力战报 ({win})")
@@ -258,6 +262,8 @@ print("+----------------------------------------------------------+")
 print(f"|  分流模式     : {mode}")
 print(f"|  GA 并发槽位  : 空闲 {idle} / 运行 {busy} / 总计 {idle + busy}")
 print(f"|  GA 累计接单  : {total} 单（成功 {len(ok_rows)} / 成功率 {rate:.1f}%）")
+print(f"|  Watchdog闭环 : 触发 {wd['triggers_total']} / 命中 {wd['triggers_dispatched']} / 漏跑 {wd['triggers_missed']}（命中率 {wd['dispatch_hit_rate_pct']:.1f}%）")
+print(f"|  自愈与清缓存 : 自愈 {wd['auto_heal_effective']}/{wd['auto_heal_runs']} 次 | 释放纯缓存 {cg.get('files_freed', 0):,} 文件 (~{cg.get('mb_freed', 0)} MB)")
 print(f"|  异步 / 重挡  : 异步并发 {async_cnt} 单 | [重]思考档 {heavy_cnt} 单")
 print(f"|  后台总算力   : {dur_sec:.1f} 秒（{dur_sec/60.0:.1f} 分钟）")
 print(f"|  估算省流额度 : ~{saved:,} Tokens（从反重力主会话卸载）")
@@ -266,6 +272,32 @@ if mounts:
 print("+----------------------------------------------------------+")
 '@
     $pyStats | & $PythonExe - $StatsFile $PoolFile $RouterCfg $days $BaseDir
+    exit $LASTEXITCODE
+  }
+  "clean-cache" {
+    $normArgs = @()
+    foreach ($a in $RestArgs) {
+      if ($a -match '^-(DryRun|Force|Json|Dir)$') {
+        $map = @{ "-DryRun"="--dry-run"; "-Force"="--force"; "-Json"="--json"; "-Dir"="--dir" }
+        $normArgs += $map[$a]
+      } else {
+        $normArgs += $a
+      }
+    }
+    & $PythonExe (Join-Path $BaseDir "core\cache_cleaner.py") @normArgs
+    exit $LASTEXITCODE
+  }
+  "heal" {
+    $normArgs = @()
+    foreach ($a in $RestArgs) {
+      if ($a -match '^-(ForceCache|Unpause|Summary|Json|Dir)$') {
+        $map = @{ "-ForceCache"="--force-cache"; "-Unpause"="--unpause"; "-Summary"="--summary"; "-Json"="--json"; "-Dir"="--dir" }
+        $normArgs += $map[$a]
+      } else {
+        $normArgs += $a
+      }
+    }
+    & $PythonExe (Join-Path $BaseDir "core\auto_heal.py") @normArgs
     exit $LASTEXITCODE
   }
   "connect" {
@@ -315,7 +347,9 @@ Antigravity Turbo (Windows) — 反重力 × Gemini Desktop App 双核涡轮增�
   ag-turbo smoke [--fix] [--live] [--json]     跨平台冒烟自检与自动修复（--live 真机端到端校验）
   ag-turbo update [--live] [--no-smoke]        拉取最新版本、无损重装并自动跑冒烟测试
   ag-turbo check-update [--json]               检测 GitHub 是否有新版本
-  ag-turbo stats [--days 7]                    打印双核省流战报卡片
+  ag-turbo stats [--days 7]                    打印双核省流战报卡片（含 Watchdog 漏跑与缓存自愈）
+  ag-turbo clean-cache [--dry-run] [--dir <P>] 按最久未动自动清理纯缓存（防 GA 100,000 文件备份弹窗）
+  ag-turbo heal [--force-cache] [--unpause]    一键自愈死进程槽位锁、备份超限弹窗与陈旧缓存
   ag-turbo mode [aggressive|balanced|off]      查看/切换自动分流灵敏度（秒生效）
   ag-turbo lang [zh|en]                        查看/切换左侧会话栏中英文模式
   ag-turbo list [--group] [--all]              查看左侧全部会话状态与统计

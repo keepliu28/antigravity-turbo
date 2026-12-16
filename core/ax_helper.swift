@@ -770,8 +770,19 @@ func isConversationIdleAndReady(_ mw: AXUIElement) -> Bool {
     if axFind(mw, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
         return false
     }
-    if findBackupLimitContinueButton(mw) != nil {
-        return false
+    if let backupContinueBtn = findBackupLimitContinueButton(mw) {
+        // 自动点掉残留的 100,000 文件备份超限确认卡（[继续 ⌘↩]），避免卡死复用槽位
+        if axPress(backupContinueBtn) == .success {
+            _ = waitUntil(timeoutSec: 0.8, intervalMs: 60) {
+                findBackupLimitContinueButton(mw) == nil
+            }
+        }
+        if findBackupLimitContinueButton(mw) != nil {
+            return false
+        }
+        if axFind(mw, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+            return false
+        }
     }
     guard let ta = findComposerTextArea(mw) else { return false }
     if let enabled = axBool(ta, kAXEnabledAttribute), !enabled {
@@ -2303,7 +2314,7 @@ if cmd == "dispatch" {
             restore_sec: r.elapsedSec
         ))
     } else {
-        let allBusy = !preferredConvIds.isEmpty && reuse.skippedBusyCount > 0
+        let allBusy = (!preferredConvIds.isEmpty || !excludedConvIds.isEmpty) && reuse.skippedBusyCount > 0
         emitAndExit(JSONResult(
             ok: false,
             code: 13,
@@ -2510,6 +2521,13 @@ if cmd == "conv-status" {
         }
         if selected, let window = getMainWindow(axApp) {
             toolAllowed = allowToolConfirmation(window)
+            if toolAllowed == nil, dismissBackupLimitCardIfPresent(axApp) {
+                toolAllowed = "backup_continue"
+            }
+        }
+    } else if isSelected, let window = getMainWindow(axApp), findBackupLimitContinueButton(window) != nil {
+        if dismissBackupLimitCardIfPresent(axApp) {
+            toolAllowed = "backup_continue"
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()

@@ -26,7 +26,7 @@ To cut Antigravity prompt & return token burn by **>95%**:
 2. When calling `dispatch_async(..., profile="image|media|ui|xpost|research|audit|code")`, `mcp_server.py` v2.1 automatically walks up from `dir` to locate `.ga-brain/` and injects a 2-line zero-token pointer telling GA to `client:view_file` the matching taste card directly on **GA's own token budget**.
 3. **Drop-Box Manifest Rule**: Antigravity sends only a 2–3 line task brief (topic + target output file path). GA writes finished PNGs/MP3s/WAVs/MP4s/MDs directly to local disk and returns a **≤12-line receipt** in `result.md` (status, file paths + specs, 1–3 line takeaway, next handoff action) ending with `DONE`.
 
-## 3. MCP Tools (`gemini-app` v2.1)
+## 3. MCP Tools (`gemini-app` v2.3)
 
 1. **`dispatch_async(dir, brief_text, label, profile, heavy, timeout, conv_id)`** *(Preferred default — 0-blocking)*
    - Pass `profile="image"` for Nano Banana 2048px image gen / Python-rendered diagrams (uses Gemini App's separate quota, 0 AGY image quota).
@@ -35,9 +35,11 @@ To cut Antigravity prompt & return token burn by **>95%**:
 2. **`collect(job_id, wait_sec, include_full_result)`**
    - `wait_sec=0` polls immediately; `wait_sec=120` waits up to 2 minutes and returns the compact `result.md`.
 3. **`stats(days=7)`**
-   - Returns dual-core metrics: completed jobs, success rate, total GA compute seconds, estimated Antigravity tokens saved, and live pool slots.
-4. **`dispatch` / `followup` / `status`**
-   - Fully backwards-compatible synchronous dispatch, conversation follow-up, and status checks.
+   - Returns dual-core metrics: completed jobs, success rate, total GA compute seconds, estimated Antigravity tokens saved, live pool slots, Watchdog trigger-vs-dispatch hit rate, and automatic cache cleanup telemetry.
+4. **`heal(dir, force_cache)`**
+   - Runs one-click cross-platform GA self-healing: reaps dead-PID pool leases, dismisses stuck 100,000-file backup cards, and prunes oldest inactive pure caches (`node_modules`, `.next`, `__pycache__`) when mounted folders approach the 100k backup limit.
+5. **`dispatch` / `followup` / `status`**
+   - Fully backwards-compatible synchronous dispatch, conversation follow-up, and status checks (with automatic staggered code-13 retry).
 
 ## 4. Seamless Fallback
 - Default to the active workspace directory. If an older session hasn't reloaded the `profile` schema yet, include a 1-line `.ga-brain` pointer at the top of `brief_text`.

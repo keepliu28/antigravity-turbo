@@ -726,6 +726,97 @@ namespace AntigravityTurbo
             return null;
         }
 
+        private static bool TextIndicatesBackupLimit(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string lower = text.ToLowerInvariant();
+            if (lower.Contains("backup can't be completed") ||
+                lower.Contains("backup can\u2019t be completed") ||
+                lower.Contains("backup limit") ||
+                lower.Contains("100,000-file") ||
+                lower.Contains("continue without a backup"))
+            {
+                return true;
+            }
+            if (text.Contains("无法完成备份") ||
+                text.Contains("备份上限") ||
+                text.Contains("备份失败") ||
+                text.Contains("不备份继续"))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool DismissBackupLimitPromptInRoot(AutomationElement root, IntPtr hwnd)
+        {
+            if (root == null) return false;
+            try
+            {
+                bool foundCard = false;
+                var texts = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                if (texts != null)
+                {
+                    foreach (AutomationElement t in texts)
+                    {
+                        if (TextIndicatesBackupLimit(SafeName(t)))
+                        {
+                            foundCard = true;
+                            break;
+                        }
+                    }
+                }
+                if (!foundCard)
+                {
+                    var links = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+                    if (links != null)
+                    {
+                        foreach (AutomationElement lk in links)
+                        {
+                            string ln = SafeName(lk);
+                            if (TextIndicatesBackupLimit(ln) || ln.IndexOf("settings", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                // Only match settings link when paired with Continue button in main pane
+                                if (TextIndicatesBackupLimit(ln))
+                                {
+                                    foundCard = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!foundCard) return false;
+
+                Rect wr = SafeRect(root);
+                var allBtns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                if (allBtns != null)
+                {
+                    foreach (AutomationElement b in allBtns)
+                    {
+                        string bn = SafeName(b).Trim();
+                        if (bn.Equals("继续", StringComparison.OrdinalIgnoreCase) ||
+                            bn.Equals("Continue", StringComparison.OrdinalIgnoreCase) ||
+                            bn.StartsWith("继续", StringComparison.OrdinalIgnoreCase) ||
+                            bn.StartsWith("Continue", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Rect r = SafeRect(b);
+                            if (r.IsEmpty || (r.Left > wr.Left + 200 && r.Top > wr.Top + 60))
+                            {
+                                if (ActivateElement(b, hwnd, false))
+                                {
+                                    Thread.Sleep(350);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static bool HasStopButton(AutomationElement root)
         {
             var btn = FindByControlAndNames(root, ControlType.Button, StopButtonNames);
@@ -1300,6 +1391,7 @@ namespace AntigravityTurbo
                 {
                     ActivateElement(match.Element, hwnd, true);
                     Thread.Sleep(800);
+                    DismissBackupLimitPromptInRoot(root, hwnd);
                     if (!HasStopButton(root))
                     {
                         chosenConvId = match.ConvId;
@@ -1333,6 +1425,8 @@ namespace AntigravityTurbo
                 RestoreForeground(prevHwnd);
                 return Emit(14, false, "Failed to input or send prompt to Gemini Desktop App", null);
             }
+            Thread.Sleep(350);
+            bool backupSkipped = DismissBackupLimitPromptInRoot(root, hwnd);
 
             if (string.IsNullOrEmpty(chosenConvId))
             {
@@ -1368,6 +1462,7 @@ namespace AntigravityTurbo
             return Emit(0, true, "Dispatched prompt to Windows Gemini Desktop App", new Dictionary<string, object>
             {
                 { "conv_id", chosenConvId },
+                { "backup_skipped", backupSkipped },
                 { "mount_dir", mountCanon },
                 { "folder_mode", folderMode },
                 { "dispatch_mode", dispatchMode },
@@ -1408,6 +1503,12 @@ namespace AntigravityTurbo
             bool hasStop = HasStopButton(root);
             bool toolAllowed = false;
             bool needsAttention = false;
+
+            if (allowTool && DismissBackupLimitPromptInRoot(root, hwnd))
+            {
+                toolAllowed = true;
+                hasStop = HasStopButton(root);
+            }
 
             // Exact match only for tool confirmation buttons to avoid false clicks on unrelated buttons
             AutomationElement allowBtn = null;
@@ -1583,10 +1684,20 @@ namespace AntigravityTurbo
         private static int CmdDismissBackupPrompt()
         {
             bool running = IsGeminiRunning();
-            return Emit(0, true, "Checked backup prompt", new Dictionary<string, object>
+            bool skipped = false;
+            if (running)
+            {
+                IntPtr hwnd;
+                var root = GetGeminiRootElement(out hwnd, false);
+                if (root != null)
+                {
+                    skipped = DismissBackupLimitPromptInRoot(root, hwnd);
+                }
+            }
+            return Emit(0, true, skipped ? "Dismissed backup limit prompt" : "Checked backup prompt", new Dictionary<string, object>
             {
                 { "gemini_running", running },
-                { "backup_skipped", false },
+                { "backup_skipped", skipped },
             });
         }
 

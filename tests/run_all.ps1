@@ -9,8 +9,10 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 
 $RepoDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$PyCmd = Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $PyCmd) { throw "Python 3 not found in PATH." }
+$PyCmd = Get-Command python, python3 -All -ErrorAction SilentlyContinue |
+  Where-Object { $_.Source -and ($_.Source -notmatch '\\Microsoft\\WindowsApps\\') } |
+  Select-Object -First 1
+if (-not $PyCmd) { throw "Python 3 not found in PATH (excluding WindowsApps stub)." }
 $PythonExe = $PyCmd.Source
 
 Write-Host "=== 1. ga-auto-router 双语分诊单元测试 (含 Windows 盘符与根路径) ===" -ForegroundColor Cyan
@@ -56,13 +58,46 @@ from pathlib import Path
 mcp_server = sys.argv[1]
 repo_dir = Path(sys.argv[2])
 
-# Also validate platform_utils + run_status import cleanly on Windows (no fcntl crash)
+# Also validate platform_utils + run_status + cache_cleaner + auto_heal import cleanly on Windows (no fcntl crash)
 sys.path.insert(0, str(repo_dir / "core"))
-import platform_utils, run_status
+import platform_utils, run_status, cache_cleaner, auto_heal
 assert platform_utils.pid_alive(os.getpid()) is True
 assert platform_utils.pid_alive(99999999) is False
 assert platform_utils.is_subpath(r"e:\code\app", r"E:\Code") is True
 assert platform_utils.is_subpath(r"D:\other", r"E:\Code") is False
+
+# Verify Windows age-ordered cache_cleaner preserves active project & user source files
+with tempfile.TemporaryDirectory() as ctd:
+    mount = Path(ctd)
+    old_proj = mount / "old-app"
+    (old_proj / "node_modules" / "pkg").mkdir(parents=True)
+    (old_proj / "package.json").write_text("{}", encoding="utf-8")
+    (old_proj / "src.txt").write_text("keep", encoding="utf-8")
+    for i in range(60):
+        (old_proj / "node_modules" / "pkg" / f"f{i}.js").write_text("1", encoding="utf-8")
+    old_ts = time.time() - 12 * 86400
+    for p in [old_proj, *old_proj.rglob("*")]:
+        os.utime(p, (old_ts, old_ts))
+    active_proj = mount / "active-app"
+    (active_proj / "node_modules" / "pkg").mkdir(parents=True)
+    (active_proj / "package.json").write_text("{}", encoding="utf-8")
+    for i in range(60):
+        (active_proj / "node_modules" / "pkg" / f"a{i}.js").write_text("1", encoding="utf-8")
+    cres = cache_cleaner.ensure_mount_under_limit(
+        active_proj,
+        active_dir=active_proj,
+        mount_override=mount,
+        high_water=90,
+        low_water=70,
+        check_processes=False,
+        state_dir=mount / ".state",
+    )
+    assert cres["action"] == "pruned" and not (old_proj / "node_modules").exists()
+    assert (old_proj / "src.txt").is_file() and (active_proj / "node_modules").is_dir()
+    st_bridge = mount / ".state-bridge"
+    st_bridge.mkdir(parents=True)
+    (st_bridge / "bridge_roots.json").write_text(json.dumps({"roots": [str(mount)]}), encoding="utf-8")
+    assert cache_cleaner.resolve_mount_for_dir(active_proj, state_dir=st_bridge) is not None
 
 with tempfile.TemporaryDirectory() as td:
     td_path = Path(td)
@@ -70,12 +105,21 @@ with tempfile.TemporaryDirectory() as td:
     result_file = td_path / "result.md"
     stats_file = td_path / "stats.jsonl"
     state_dir = td_path / "state"
+    attempt_flag = td_path / "first_code13.flag"
     fake_cli.write_text(
         f"""import sys, time
 from pathlib import Path
+if "dismiss-backup-prompt" in sys.argv:
+    print('{{"ok":true,"backup_skipped":true}}')
+    sys.exit(0)
+flag = Path({str(attempt_flag)!r})
+if not flag.exists():
+    flag.write_text("1", encoding="utf-8")
+    sys.stderr.write("simulated code 13 busy\\n")
+    sys.exit(13)
 brief_idx = sys.argv.index("--brief") + 1
 brief_text = Path(sys.argv[brief_idx]).read_text(encoding="utf-8")
-time.sleep(0.2)
+time.sleep(0.1)
 Path({str(result_file)!r}).write_text("状态: ok\\n结果: " + brief_text.splitlines()[0] + "\\nDONE\\n", encoding="utf-8")
 print({str(result_file)!r})
 """,
@@ -106,7 +150,7 @@ print({str(result_file)!r})
         return json.loads(line)
 
     tools = [t["name"] for t in rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
-    assert set(["dispatch", "dispatch_async", "collect", "followup", "status", "stats"]).issubset(tools), tools
+    assert set(["dispatch", "dispatch_async", "collect", "followup", "status", "stats", "heal"]).issubset(tools), tools
 
     t0 = time.monotonic()
     # Verify .ga-brain auto-discovery + profile pointer injection (v2.1)
@@ -126,14 +170,14 @@ print({str(result_file)!r})
     assert d2["status"] == "running" and d2["profile"] == "image" and ms < 2500, (d2, ms)
 
     d3 = json.loads(rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-        "name": "collect", "arguments": {"job_id": d2["job_id"], "wait_sec": 10}
+        "name": "collect", "arguments": {"job_id": d2["job_id"], "wait_sec": 15}
     }})["result"]["content"][0]["text"])
-    assert d3["status"] == "done" and "[重] [GA共享外脑·profile=image]" in d3["result"], d3
+    assert d3["status"] == "done" and d3["retries"] == 1 and "[重] [GA共享外脑·profile=image]" in d3["result"], d3
 
     d4 = json.loads(rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
         "name": "stats", "arguments": {"days": 7}
     }})["result"]["content"][0]["text"])
-    assert d4["ga_jobs_total"] == 1 and d4["ga_jobs_ok"] == 1 and d4["heavy_tier_jobs"] == 1, d4
+    assert d4["ga_jobs_total"] == 1 and d4["ga_jobs_ok"] == 1 and "watchdog" in d4 and "cache_guard" in d4, d4
 
     proc.terminate()
     proc.wait(timeout=5)
@@ -177,6 +221,7 @@ assert cfg["plugins"]["ga-auto-router"]["enabled"] is True
 
 hooks = json.loads((h / ".gemini/config/plugins/ga-auto-router/hooks.json").read_text(encoding="utf-8"))
 assert "hook.cmd" in hooks["ga-auto-router"]["PreInvocation"][0]["command"]
+assert "hook.cmd Stop" in hooks["ga-auto-router"]["Stop"][0]["command"]
 assert (h / ".agents/skills/gemini-app/SKILL.md").is_file()
 assert not (h / ".gemini/config/skills/gemini-app").exists(), "Anti-recursion violated!"
 print("SANDBOX INSTALL & IDEMPOTENCY PASSED!")
@@ -194,7 +239,11 @@ print("SANDBOX INSTALL & IDEMPOTENCY PASSED!")
   $modeOut = (& (Join-Path $TmpHome ".local\bin\ag-turbo.cmd") mode balanced) -join "`n"
   if ($modeOut -notmatch "balanced") { throw "ag-turbo mode balanced failed: $modeOut" }
   $statsOut = (& (Join-Path $TmpHome ".local\bin\ag-turbo.cmd") stats) -join "`n"
-  if ($statsOut -notmatch "Antigravity Turbo") { throw "ag-turbo stats failed: $statsOut" }
+  if ($statsOut -notmatch "Watchdog闭环") { throw "ag-turbo stats failed: $statsOut" }
+  $cleanOut = (& (Join-Path $TmpHome ".local\bin\ag-turbo.cmd") clean-cache --dry-run --dir $TmpHome) -join "`n"
+  if ($cleanOut -notmatch "挂载目录缓存巡检") { throw "ag-turbo clean-cache failed: $cleanOut" }
+  $healOut = (& (Join-Path $TmpHome ".local\bin\ag-turbo.cmd") heal --dir $TmpHome) -join "`n"
+  if ($healOut -notmatch "自动自愈完成") { throw "ag-turbo heal failed: $healOut" }
   $updOut = (& (Join-Path $TmpHome ".local\bin\ag-turbo.cmd") check-update --offline --json) -join "`n"
   if ($updOut -notmatch '"local_version"') { throw "ag-turbo check-update failed: $updOut" }
 
@@ -210,9 +259,11 @@ print("SANDBOX INSTALL & IDEMPOTENCY PASSED!")
   Write-Host "SANDBOX SMOKE & SELF-HEAL PASSED!" -ForegroundColor Green
   Remove-Item Env:AG_TURBO_TEST_HOME, Env:AG_TURBO_HOME -ErrorAction SilentlyContinue
 
-  # Verify hook.cmd fail-open JSON output
+  # Verify hook.cmd fail-open JSON output (PreInvocation + Stop)
   $hookOut = ('{"invocationNum":0,"lastUserInput":"你好"}' | & cmd /c (Join-Path $TmpHome ".gemini\config\plugins\ga-auto-router\hook.cmd") PreInvocation) -join "`n"
-  if ($hookOut -notmatch '"injectSteps"') { throw "hook.cmd failed: $hookOut" }
+  if ($hookOut -notmatch '"injectSteps"') { throw "hook.cmd PreInvocation failed: $hookOut" }
+  $stopOut = ('{"hookEventName":"Stop"}' | & cmd /c (Join-Path $TmpHome ".gemini\config\plugins\ga-auto-router\hook.cmd") Stop) -join "`n"
+  if ($stopOut -notmatch '"decision"') { throw "hook.cmd Stop failed: $stopOut" }
   Write-Host "SANDBOX CLI & HOOK.CMD PASSED!" -ForegroundColor Green
 
   # Clean uninstall & verify user files 100% preserved
@@ -260,11 +311,30 @@ patterns = [
 ]
 
 hits = []
-for p in repo.rglob("*"):
+candidates = []
+try:
+    import subprocess as _sp
+    ls_out = _sp.check_output(
+        ["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        stderr=_sp.DEVNULL,
+    )
+    for raw_rel in ls_out.decode("utf-8", errors="replace").split("\0"):
+        if raw_rel:
+            candidates.append(repo / raw_rel)
+except Exception:
+    candidates = list(repo.rglob("*"))
+
+for p in candidates:
     if not p.is_file():
         continue
     rel = p.relative_to(repo).as_posix()
-    if rel.startswith(".git/") or rel in ("tests/run_all.sh", "tests/run_all.ps1"):
+    if (
+        rel.startswith(".git/")
+        or rel.startswith(".gemini-task/")
+        or "/__pycache__/" in f"/{rel}"
+        or "/node_modules/" in f"/{rel}"
+        or rel in ("tests/run_all.sh", "tests/run_all.ps1")
+    ):
         continue
     try:
         text = p.read_text(encoding="utf-8")

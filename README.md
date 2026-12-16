@@ -119,6 +119,7 @@ flowchart LR
 | **查看双核省了多少额度** | 「看下双核战报」 | `ag-turbo stats` |
 | **调节自动分流灵敏度** | 「把双核模式切到均衡/激进」 | `ag-turbo mode balanced` / `aggressive` |
 | **检查新版 / 一键升级并跑冒烟测试** | 「帮我更新 Antigravity Turbo 并跑冒烟测试」 | `ag-turbo update` / `ag-turbo smoke --fix --live` |
+| **自动清陈旧纯缓存（防 GA 10 万文件备份弹窗）与漏跑自愈** | 全自动触发（超 8.5 万文件按最久未动自动清纯缓存 + Watchdog 漏跑纠偏） | `ag-turbo clean-cache` / `ag-turbo heal` |
 
 ---
 

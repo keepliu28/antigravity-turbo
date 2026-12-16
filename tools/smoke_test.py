@@ -169,6 +169,8 @@ def check_layout_and_version(base_dir: Path) -> dict[str, Any]:
         "core/mcp_server.py",
         "core/gemini-app-run",
         "core/platform_utils.py",
+        "core/cache_cleaner.py",
+        "core/auto_heal.py",
         "core/run_status.py",
         "tools/conv-cli/conv-cli.mjs",
         "skills/gemini-app/SKILL.md",
@@ -256,7 +258,7 @@ def check_mcp_v21(base_dir: Path) -> dict[str, Any]:
                     return json.loads(line)
 
                 tools = [t["name"] for t in rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
-                required_tools = {"dispatch", "dispatch_async", "collect", "followup", "status", "stats"}
+                required_tools = {"dispatch", "dispatch_async", "collect", "followup", "status", "stats", "heal"}
                 if not required_tools.issubset(tools):
                     raise AssertionError(f"Missing MCP tools: {required_tools - set(tools)}")
 
@@ -302,7 +304,7 @@ def check_mcp_v21(base_dir: Path) -> dict[str, Any]:
             "name": "MCP v2.1 异步协议与 .ga-brain 注入",
             "status": "pass",
             "blocking": True,
-            "detail": f"6 个工具齐备，dispatch_async={ms:.0f}ms，.ga-brain 向上自动发现与中文 UTF-8 正常",
+            "detail": f"7 个工具齐备，dispatch_async={ms:.0f}ms，.ga-brain 向上自动发现与中文 UTF-8 正常",
             "hint": "",
         }
     except Exception as exc:
@@ -366,8 +368,17 @@ def check_router_hook(home_dir: Path, base_dir: Path) -> dict[str, Any]:
             if "injectSteps" not in parsed_a:
                 raise AssertionError(f"Invalid hook JSON: {r_a.stdout[:200]}")
 
-            # 2) Windows hook.cmd wrapper check
-            extra_note = ""
+            # 2) Stop Watchdog hook fail-open JSON check
+            payload_stop = json.dumps({"hookEventName": "Stop", "conversationId": "smoke-conv", "cwd": mount_dir})
+            r_stop = _run([node, str(hook_mjs), "Stop"], input_text=payload_stop, env=env, timeout=8)
+            if r_stop.returncode != 0:
+                raise RuntimeError(f"hook.mjs Stop exited {r_stop.returncode}: {r_stop.stderr[:200]}")
+            parsed_stop = json.loads(r_stop.stdout.strip() or "{}")
+            if parsed_stop.get("decision") != "allow":
+                raise AssertionError(f"Invalid Stop hook JSON: {r_stop.stdout[:200]}")
+
+            # 3) Windows hook.cmd wrapper check (PreInvocation + Stop)
+            extra_note = " + Watchdog Stop 闭环正常"
             if IS_WIN and (plugin_dir / "hook.cmd").is_file():
                 r_cmd = _run(
                     ["cmd", "/c", str(plugin_dir / "hook.cmd"), "PreInvocation"],
@@ -376,8 +387,16 @@ def check_router_hook(home_dir: Path, base_dir: Path) -> dict[str, Any]:
                     timeout=8,
                 )
                 if r_cmd.returncode != 0 or '"injectSteps"' not in r_cmd.stdout:
-                    raise RuntimeError(f"hook.cmd failed (rc={r_cmd.returncode}): {r_cmd.stdout} {r_cmd.stderr}")
-                extra_note = " + hook.cmd 通道通过"
+                    raise RuntimeError(f"hook.cmd PreInvocation failed (rc={r_cmd.returncode}): {r_cmd.stdout} {r_cmd.stderr}")
+                r_cmd_stop = _run(
+                    ["cmd", "/c", str(plugin_dir / "hook.cmd"), "Stop"],
+                    input_text=payload_stop,
+                    env=env,
+                    timeout=8,
+                )
+                if r_cmd_stop.returncode != 0 or '"decision"' not in r_cmd_stop.stdout:
+                    raise RuntimeError(f"hook.cmd Stop failed (rc={r_cmd_stop.returncode}): {r_cmd_stop.stdout} {r_cmd_stop.stderr}")
+                extra_note += " + hook.cmd 双事件通道通过"
 
         return {
             "id": "router_hook",

@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from auto_heal import run_auto_heal, summarize_watchdog_telemetry
+from cache_cleaner import ensure_mount_under_limit, read_cleanup_summary
 from platform_utils import (
     IS_WINDOWS,
     build_cli_cmd,
@@ -83,8 +86,9 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.1.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
+CODE13_RETRY_BACKOFFS = (3.5, 7.5)
 
 PROFILE_SPECS: dict[str, tuple[list[str], str]] = {
     "image": (
@@ -213,11 +217,22 @@ TOOLS = [
     },
     {
         "name": "stats",
-        "description": "查看反重力 + GA 双核分流战报：接单数、成功率、总算力耗时、估算节省主控 Token 与当前槽位水位。",
+        "description": "查看反重力 + GA 双核分流战报：接单数、成功率、Watchdog 漏跑监测、自动清理缓存与当前槽位水位。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "days": {"type": "number", "description": "统计最近几天（默认 7，0 表示全部）", "default": 7},
+            },
+        },
+    },
+    {
+        "name": "heal",
+        "description": "一键执行 GA 后台自愈：清理死进程槽位锁、点掉 100k 备份超限弹窗、按最久未动自动清理纯缓存。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "可选：目标或挂载目录路径", "default": ""},
+                "force_cache": {"type": "boolean", "description": "是否强制立即重扫挂载目录文件数", "default": False},
             },
         },
     },
@@ -301,6 +316,94 @@ def _record_stat(entry: dict) -> None:
         pass
 
 
+def _record_dispatch_receipt(project_dir: str, mode: str, profile: str = "", label: str = "", job_id: str = "") -> None:
+    """Write immediate dispatch receipt so ga-auto-router Watchdog confirms GA ran within <5ms."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        payload = {
+            "ts": round(now, 3),
+            "ts_ms": int(now * 1000),
+            "iso": datetime.datetime.now().isoformat(timespec="seconds"),
+            "mode": mode,
+            "job_id": job_id,
+            "dir": project_dir,
+            "profile": profile,
+            "label": label,
+            "pid": os.getpid(),
+        }
+        tmp = STATE_DIR / f".last_dispatch.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(STATE_DIR / "last_dispatch.json")
+        with (STATE_DIR / "dispatches.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _record_dispatch_error(project_dir: str, returncode: int, error_text: str, job_id: str = "") -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        payload = {
+            "ts": round(now, 3),
+            "ts_ms": int(now * 1000),
+            "iso": datetime.datetime.now().isoformat(timespec="seconds"),
+            "job_id": job_id,
+            "dir": project_dir,
+            "returncode": int(returncode),
+            "error": (error_text or "")[:400],
+        }
+        tmp = STATE_DIR / f".last_dispatch_error.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(STATE_DIR / "last_dispatch_error.json")
+    except OSError:
+        pass
+
+
+def _is_retryable_code13(returncode: int, err_text: str) -> bool:
+    if returncode != 13:
+        return False
+    low = (err_text or "").lower()
+    if "不在任何已连接父目录内" in err_text or "unconnected" in low:
+        return False
+    return True
+
+
+def _invoke_cli_with_self_heal(cmd: list[str], project_dir: str) -> tuple[subprocess.CompletedProcess[str], int]:
+    """Run gemini-app-run with preflight 100k-file cache guard and staggered code-13 self-healing retry."""
+    try:
+        ensure_mount_under_limit(project_dir, active_dir=project_dir, state_dir=STATE_DIR)
+    except Exception:
+        pass
+
+    retries = 0
+    max_retries = len(CODE13_RETRY_BACKOFFS)
+    while True:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_subprocess_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        )
+        if proc.returncode == 0:
+            return proc, retries
+        err_blob = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        if retries >= max_retries or not _is_retryable_code13(proc.returncode, err_blob):
+            return proc, retries
+        # Auto-heal dead leases / backup limit popup / over-limit caches before staggered retry
+        try:
+            run_auto_heal(project_dir, reason=f"retry_code13_{retries + 1}", state_dir=STATE_DIR, cli_bin=CLI_BIN)
+        except Exception:
+            pass
+        delay = CODE13_RETRY_BACKOFFS[retries] + random.uniform(0.2, 1.5)
+        retries += 1
+        time.sleep(delay)
+
+
 def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
@@ -340,6 +443,7 @@ def _run_dispatch(
     label: str = "",
     profile: str = "",
 ) -> dict:
+    _record_dispatch_receipt(project_dir, "followup" if conv_id else "sync", profile=profile, label=label)
     final_brief = _compose_brief(project_dir, brief_text, heavy, profile)
     t0 = time.monotonic()
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
@@ -349,18 +453,11 @@ def _run_dispatch(
         cmd = build_cli_cmd(CLI_BIN, ["--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)])
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_subprocess_env(),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
-        )
+        proc, retries = _invoke_cli_with_self_heal(cmd, project_dir)
         dur = round(max(0.0, time.monotonic() - t0), 2)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            _record_dispatch_error(project_dir, proc.returncode, err)
             _record_stat(
                 {
                     "ts": round(time.time(), 2),
@@ -372,6 +469,7 @@ def _run_dispatch(
                     "heavy": bool(heavy),
                     "ok": False,
                     "returncode": proc.returncode,
+                    "retries": retries,
                     "duration_sec": dur,
                     "saved_tokens_est": 0,
                     "error": err[:240],
@@ -431,6 +529,7 @@ def _run_dispatch_async(
 
     ts_tag = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     job_id = f"ga-{ts_tag}-{uuid.uuid4().hex[:6]}"
+    _record_dispatch_receipt(project_dir, "async", profile=profile, label=label, job_id=job_id)
     final_brief = _compose_brief(project_dir, brief_text, heavy, profile)
 
     brief_path = ASYNC_JOBS_DIR / f"{job_id}.brief.md"
@@ -515,19 +614,13 @@ def _execute_async_job_worker(meta_path_str: str) -> int:
         cmd.extend(["--conv-id", conv_id])
 
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_subprocess_env(),
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
-    )
+    proc, retries = _invoke_cli_with_self_heal(cmd, project_dir)
     dur = round(max(0.0, time.monotonic() - t0), 2)
 
     stdout_text = (proc.stdout or "").strip()
     stderr_text = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        _record_dispatch_error(project_dir, proc.returncode, stderr_text or stdout_text, job_id=meta["job_id"])
     result_path = stdout_text.splitlines()[-1] if stdout_text else ""
     result_text = ""
     if proc.returncode == 0 and result_path and Path(result_path).is_file():
@@ -545,6 +638,7 @@ def _execute_async_job_worker(meta_path_str: str) -> int:
         "status": "done" if ok else "failed",
         "ok": ok,
         "returncode": proc.returncode,
+        "retries": retries,
         "duration_sec": dur,
         "started_at": meta.get("started_at", ""),
         "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -722,6 +816,7 @@ def _run_stats(days: float = 7.0) -> dict:
     heavy_cnt = sum(1 for r in rows if r.get("heavy"))
     async_cnt = sum(1 for r in rows if r.get("mode") == "async")
 
+    watchdog = summarize_watchdog_telemetry(days=days, state_dir=STATE_DIR)
     payload = {
         "window_days": days,
         "ga_jobs_total": total,
@@ -732,6 +827,8 @@ def _run_stats(days: float = 7.0) -> dict:
         "total_ga_compute_sec": total_dur,
         "estimated_agy_tokens_saved": saved_tokens,
         "pool": _read_pool_summary(),
+        "watchdog": watchdog,
+        "cache_guard": watchdog.get("cache_guard") or read_cleanup_summary(days=days, state_dir=STATE_DIR),
         "recent_jobs": rows[-5:],
         "stats_file": str(STATS_FILE),
     }
@@ -799,6 +896,15 @@ def handle_request(req: dict) -> dict | None:
             res = _run_status(bool(args.get("all", False)))
         elif name == "stats":
             res = _run_stats(float(args.get("days", 7)))
+        elif name == "heal":
+            heal_res = run_auto_heal(
+                str(args.get("dir") or ""),
+                reason="mcp_heal_tool",
+                force_cache_scan=bool(args.get("force_cache", False)),
+                state_dir=STATE_DIR,
+                cli_bin=CLI_BIN,
+            )
+            res = {"content": [{"type": "text", "text": json.dumps(heal_res, ensure_ascii=False, indent=2)}]}
         else:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
         return {"jsonrpc": "2.0", "id": req_id, "result": res}

@@ -147,10 +147,34 @@ if helper_bin.is_file():
         check_msg = str(exc)
 
 pool_file = default_state_dir() / "conv_pool.json"
+state_dir_path = pool_file.parent
 pool_slots = 0
 if pool_file.is_file():
     try:
         pool_slots = len((json.loads(pool_file.read_text(encoding="utf-8")).get("conversations") or {}))
+    except Exception:
+        pass
+
+watchdog_stop_hook = False
+hooks_json_path = plugin_dir / "hooks.json"
+if hooks_json_path.is_file():
+    try:
+        hj = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+        watchdog_stop_hook = "Stop" in (hj.get("ga-auto-router") or {})
+    except Exception:
+        pass
+
+mount_files_ok = True
+mount_file_counts = {}
+mfc_file = state_dir_path / "mount_file_counts.json"
+if mfc_file.is_file():
+    try:
+        for v in (json.loads(mfc_file.read_text(encoding="utf-8")) or {}).values():
+            if isinstance(v, dict) and v.get("mount_dir"):
+                fc = int(v.get("total_files") or 0)
+                mount_file_counts[v["mount_dir"]] = fc
+                if fc >= 100000:
+                    mount_files_ok = False
     except Exception:
         pass
 
@@ -216,6 +240,9 @@ report = {
         "pool_slots": pool_slots,
         "mcp_configured": mcp_ok,
         "router_plugin_installed": plugin_dir.is_dir() and plugin_enabled,
+        "watchdog_stop_hook": watchdog_stop_hook,
+        "mount_files_under_100k": mount_files_ok,
+        "mount_file_counts": mount_file_counts,
         "skill_installed": skill_path.is_file(),
         "anti_recursion_clean": not anti_loop_bad_skill.exists(),
     },
@@ -248,7 +275,7 @@ mode_desc = "原生本地关联目录 (W1-Local)" if c["backend_mode"] == "nativ
 print(f"{mark(True)} 驱动后端模式: {mode_desc}")
 print(f"{mark(len(c['connected_folders']) > 0 or c['backend_mode'] == 'uia_bridge')} 已登记目录: {c['connected_folders'] or '未登记（可用 ag-turbo pool 4 --dir <目录> 自动登记）'}")
 print(f"{mark(c['pool_slots'] > 0)} 后台并发槽位: {c['pool_slots']} 槽")
-print(f"{mark(c['mcp_configured'])} 异步双核 MCP | {mark(c['router_plugin_installed'])} 自动分诊插件 | {mark(c['skill_installed'])} 宿主技能 | {mark(c['anti_recursion_clean'])} 防套娃隔离")
+print(f"{mark(c['mcp_configured'])} 异步双核 MCP | {mark(c['router_plugin_installed'])} 自动分诊插件 | {mark(c['watchdog_stop_hook'])} Watchdog 漏跑监测 | {mark(c['mount_files_under_100k'])} 挂载缓存<100k | {mark(c['anti_recursion_clean'])} 防套娃隔离")
 
 if manual_steps:
     print("\n仅剩以下需手动确认的步骤：")

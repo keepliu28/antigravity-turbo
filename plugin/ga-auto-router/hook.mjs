@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// ga-auto-router: Antigravity PreInvocation Dual-Core Auto-Router (Bilingual ZH/EN)
-// Runs on invocationNum === 0 (<80ms), checks mounted dirs, live GA pool slots,
-// and context token pressure. Routes compute-heavy tasks to Gemini App async pool
-// (Tier B) or dual-core scatter-gather (Tier C), while keeping quick Q&A, visual UI,
-// privileged host ops, and high-risk actions on Antigravity (Tier A, silent).
+// ga-auto-router: Antigravity PreInvocation + Stop Dual-Core Auto-Router & Watchdog (ZH/EN)
+// 1. PreInvocation (invocationNum === 0): classifies task, checks mounted dirs, pool slots & context tokens,
+//    injects Tier B / Tier C / FORCE_B GA directives, and logs trigger receipts.
+// 2. PreInvocation (invocationNum === 1): real-time Watchdog checks if triggered GA task was actually dispatched;
+//    if bypassed while GA is healthy, injects one corrective nudge; if GA hit code 13 / popup stall, spawns auto_heal.py.
+// 3. Stop: reconciles every GA trigger (dispatched vs missed + root cause), enforces FORCE_B compliance,
+//    and triggers background self-healing (cache pruning + dead lease reaping + backup popup dismissal).
 
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -13,20 +15,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const DEFAULT_STATE_DIR =
-  process.platform === "win32"
+function resolveStateDir() {
+  if (process.env.GEMINI_APP_RUN_STATE_DIR) return process.env.GEMINI_APP_RUN_STATE_DIR;
+  return process.platform === "win32"
     ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), "antigravity-turbo", "state")
     : "/tmp/gemini-app-run-state";
-const STATE_DIR = process.env.GEMINI_APP_RUN_STATE_DIR || DEFAULT_STATE_DIR;
-const POOL_FILE = path.join(STATE_DIR, "conv_pool.json");
-const CONFIG_FILE =
-  process.env.GA_ROUTER_CONFIG_FILE ||
-  path.join(os.homedir(), ".gemini", "antigravity", "scratch", "ga-router-config.json");
-const UPDATE_CACHE_FILE =
-  process.env.AG_TURBO_UPDATE_CACHE ||
-  path.join(os.homedir(), ".gemini", "antigravity", "scratch", "ag-turbo-update-cache.json");
+}
+
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_NOTIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const AUTO_HEAL_COOLDOWN_MS = 45 * 1000;
+const ACTIVE_TRIGGER_TTL_MS = 20 * 60 * 1000;
 
 function parseSemver(ver) {
   const m = String(ver || "")
@@ -83,6 +82,82 @@ function findUpdateCheckerScript() {
   return "";
 }
 
+function findAutoHealScript() {
+  const candidates = [
+    process.env.AG_TURBO_HOME ? path.join(process.env.AG_TURBO_HOME, "core", "auto_heal.py") : "",
+    path.resolve(__dirname, "..", "..", "core", "auto_heal.py"),
+    path.join(os.homedir(), ".local", "share", "antigravity-turbo", "core", "auto_heal.py"),
+    path.join(process.env.LOCALAPPDATA || "", "antigravity-turbo", "core", "auto_heal.py"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p)) return p;
+    } catch {
+      // ignore
+    }
+  }
+  return "";
+}
+
+function resolvePythonBin() {
+  if (process.platform === "win32") {
+    try {
+      const mcpCfgPath = path.join(os.homedir(), ".gemini", "config", "mcp_config.json");
+      if (fs.existsSync(mcpCfgPath)) {
+        const mcpData = JSON.parse(fs.readFileSync(mcpCfgPath, "utf8")) || {};
+        const cmd = String(mcpData?.mcpServers?.["gemini-app"]?.command || "").trim();
+        if (cmd && !cmd.toLowerCase().includes("\\microsoft\\windowsapps\\") && fs.existsSync(cmd)) {
+          return cmd;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+    return "python";
+  }
+  if (fs.existsSync("/usr/bin/python3")) return "/usr/bin/python3";
+  return "python3";
+}
+
+export function spawnAutoHealIfNeeded({
+  targetDir = "",
+  reason = "watchdog",
+  stateDir = resolveStateDir(),
+  pythonBin = "",
+} = {}) {
+  if (process.env.GA_ROUTER_DISABLE_AUTO_HEAL === "1") return false;
+  const script = findAutoHealScript();
+  if (!script) return false;
+  const stampFile = path.join(stateDir, "last_auto_heal_spawn.json");
+  const now = Date.now();
+  try {
+    if (fs.existsSync(stampFile)) {
+      const prev = JSON.parse(fs.readFileSync(stampFile, "utf8")) || {};
+      if (now - Number(prev.tsMs || 0) < AUTO_HEAL_COOLDOWN_MS) {
+        return false;
+      }
+    }
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(stampFile, JSON.stringify({ tsMs: now, reason, targetDir }) + "\n", "utf8");
+  } catch {
+    // ignore
+  }
+  try {
+    const args = [script, "--reason", reason];
+    if (targetDir) args.push("--dir", targetDir);
+    const child = spawn(pythonBin || resolvePythonBin(), args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function evaluateUpdateReminder({
   localVersion,
   cache,
@@ -108,7 +183,14 @@ export function evaluateUpdateReminder({
   };
 }
 
-function maybeCheckAndBuildUpdateNotice(cacheFile = UPDATE_CACHE_FILE) {
+function defaultUpdateCacheFile() {
+  return (
+    process.env.AG_TURBO_UPDATE_CACHE ||
+    path.join(os.homedir(), ".gemini", "antigravity", "scratch", "ag-turbo-update-cache.json")
+  );
+}
+
+function maybeCheckAndBuildUpdateNotice(cacheFile = defaultUpdateCacheFile()) {
   if (process.env.AG_TURBO_NO_UPDATE_CHECK === "1") return "";
   const localVersion = readLocalTurboVersion();
   if (!localVersion) return "";
@@ -133,6 +215,7 @@ function maybeCheckAndBuildUpdateNotice(cacheFile = UPDATE_CACHE_FILE) {
           stdio: "ignore",
           windowsHide: true,
         });
+        child.on("error", () => {});
         child.unref();
       } catch {
         // never block or crash hook on background update check
@@ -165,7 +248,14 @@ function maybeCheckAndBuildUpdateNotice(cacheFile = UPDATE_CACHE_FILE) {
   return evalRes.notice;
 }
 
-export function loadRouterConfig(configFile = CONFIG_FILE) {
+function defaultConfigFile() {
+  return (
+    process.env.GA_ROUTER_CONFIG_FILE ||
+    path.join(os.homedir(), ".gemini", "antigravity", "scratch", "ga-router-config.json")
+  );
+}
+
+export function loadRouterConfig(configFile = defaultConfigFile()) {
   let fileCfg = {};
   try {
     if (fs.existsSync(configFile)) {
@@ -192,7 +282,13 @@ const RE_FORCE_GA =
   /(?:^|\s)\/(ga|gemini)\b|(丢给\s*(ga|gemini)|派给\s*(ga|gemini|桌面版)|放后台跑|丢后台跑|交给\s*(ga|gemini)|让\s*(ga|gemini)\s*(做|跑|查|写|改|看|帮)|send to ga|offload to ga|run in gemini app|dispatch to gemini)/i;
 
 const RE_META_STATUS =
-  /(双核战报|双核统计|省了多少(额度|token)|gemini\s*(进度|状态)|ga\s*(进度|状态|战报)|会话清单|统计会话状态|我要英文的|切回中文|更新\s*(antigravity[- ]?turbo|ag[- ]?turbo|双核)|冒烟测试|检查(有没有)?新版|switch.{0,12}english|switch.{0,12}chinese|dual[- ]?core stats|turbo stats|update antigravity[- ]?turbo|smoke test)/i;
+  /(双核战报|双核统计|省了多少(额度|token)|gemini\s*(进度|状态)|ga\s*(进度|状态|战报)|会话清单|统计会话状态|我要英文的|切回中文|更新\s*(antigravity[- ]?turbo|ag[- ]?turbo|双核)|冒烟测试|检查(有没有)?新版|清理缓存|clean[- ]?cache|switch.{0,12}english|switch.{0,12}chinese|dual[- ]?core stats|turbo stats|update antigravity[- ]?turbo|smoke test)/i;
+
+const RE_QUICK_LOCAL_OP =
+  /^(git\s+(status|diff|log|branch|checkout|pull|commit|push|stash|add)\b|ls\b|pwd\b|cd\b|cat\b|(看看|查下|看下)?\s*git\s*(状态|分支|提交|远端)?|推到\s*github|提交(并推送)?代码)[！!。.\s]*$/i;
+
+const RE_BARE_SHORT_WHY =
+  /^(这(个|是|条|张)?(是)?(为什么|为社么|为啥)(呢|啊|呀)?|(为什么|为社么|为啥)(呢|啊|会这样)?|啥意思|什么意思|怎么回事)[？?！!。.\s]*$/i;
 
 const RE_PURE_PRIVILEGED_OR_RISKY =
   /(git\s+push|npm\s+install|pnpm\s+install|pip\s+install|brew\s+install|删库|彻底删除|停服|轮换密钥|修改权限|生产库|正式发布|点发布|drop database|rotate keys|production deploy)/i;
@@ -210,16 +306,16 @@ const RE_CONTENT_PIPELINE =
   /(?:^|\s)\/(xpost|xvideo)\b|(写篇|写个|发\s*x|发推|推特长文|公众号|小红书|对标拆解|选题库|ppt|幻灯片|演示文稿|\b(slides?|presentation|tweet thread|long[- ]?form article)\b)/i;
 
 const RE_SHORT_DIAG_OR_RESEARCH =
-  /(不通|报错|503|502|500|超时|重启|挂了|崩溃|查日志|找回|为什么.{0,8}(错|慢|挂|不通|失败)|最低价|比价|溯源|调研|搜一下|查一下|读\s*pdf|看\s*pdf|\b(503|timeout|crash|debug logs?|root cause|price compare|research)\b)/i;
+  /(不通|报错|503|502|500|超时|重启|挂了|崩溃|查日志|找回|为什么.{1,10}(错|慢|挂|不通|失败|超时|报错)|最低价|比价|溯源|调研|搜一下|读\s*pdf|看\s*pdf|\b(503|timeout|crash|debug logs?|root cause|price compare|research)\b)/i;
 
 const RE_COMPUTE_HEAVY =
-  /(调研|研究|竞品|对比|评测|搜集|查资料|深挖|溯源|比价|排查|审计|全仓|梳理|架构|分析|代码审查|review|扫描|找\s*bug|查一下.{0,12}原因|为什么.{0,12}(挂|错|慢|失败|不通)|重构|写代码|实现|开发|模块|单测|单元测试|回归测试|补测试|测试覆盖|写脚本|脚本|批量|迁移|重写|优化性能|提速|写文档|长文|方案|起草|多版本|打擂台|盲验|独立复验|总结.{0,12}(文件|代码|资料|日志|pdf)|整理.{0,12}(资料|代码|目录|日志)|写一个|做一套|升级|改造|\b(research|investigate|audit|codebase|refactor|implement|unit tests?|regression tests?|test coverage|benchmark|migrate|rewrite|optimize|architecture|competitor|compare|deep dive|summarize files|draft docs?|write a script|blind review)\b)/i;
+  /(调研|研究|竞品|对比|评测|搜集|查资料|深挖|溯源|比价|排查|审计|全仓|梳理|架构|分析|代码审查|review|扫描|找\s*bug|查一下.{0,12}原因|为什么.{1,12}(挂|错|慢|失败|不通)|重构|写代码|实现|开发|模块|单测|单元测试|回归测试|补测试|测试覆盖|写脚本|批量|迁移|重写|优化性能|提速|写文档|长文|方案|起草|多版本|打擂台|盲验|独立复验|总结.{0,12}(文件|代码|资料|日志|pdf)|整理.{0,12}(资料|代码|目录|日志)|写一个|做一套|升级|改造|\b(research|investigate|audit|codebase|refactor|implement|unit tests?|regression tests?|test coverage|benchmark|migrate|rewrite|optimize|architecture|competitor|compare|deep dive|summarize files|draft docs?|write a script|blind review)\b)/i;
 
 const RE_DISPLAY_OR_FINISH =
   /(前端|界面|ui|ux|看板|仪表盘|可视化|图表|网页|预览|展示|交互|动效|浏览器|截图|推送|push|部署|发布|安装|install|页面|样式|动画|存草稿|留页|\b(frontend|dashboard|visuali[sz]e|chart|preview|interactive|webpage|browser|deploy|publish)\b)/i;
 
 const RE_HEAVY_THINK =
-  /(架构|方案|深度|疑难|审计|重构|全仓|竞品|对比|评测|打擂台|优化性能|提速|设计|排查|为什么|根因|10x|100x|破界|\b(architecture|deep dive|audit|refactor|root cause|benchmark|competitor|design system|optimize)\b)/i;
+  /(架构|方案|深度|疑难|审计|重构|全仓|竞品|对比|评测|打擂台|优化性能|提速|设计|排查|根因|10x|100x|破界|\b(architecture|deep dive|audit|refactor|root cause|benchmark|competitor|design system|optimize)\b)/i;
 
 const RE_MEDIUM_WORK =
   /(改|修|写|查|看|加|做|补|查错|\b(debug|test|fix|add|update|refactor|check|read|edit|inspect)\b)/i;
@@ -238,21 +334,27 @@ function pidAlive(pid) {
   }
 }
 
-export function readPoolSnapshot(poolFile = POOL_FILE) {
+export function readPoolSnapshot(poolFile = path.join(resolveStateDir(), "conv_pool.json")) {
   try {
     if (!fs.existsSync(poolFile)) {
-      return { exists: false, total: 0, idle: 0, busy: 0, mounts: [] };
+      return { exists: false, total: 0, idle: 0, busy: 0, deadBusy: 0, mounts: [] };
     }
     const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
     const convs = (raw && raw.conversations) || {};
     let idle = 0;
     let busy = 0;
+    let deadBusy = 0;
     const mounts = new Set();
     for (const entry of Object.values(convs)) {
       if (!entry || typeof entry !== "object") continue;
       if (entry.mount_dir) mounts.add(String(entry.mount_dir));
-      if (entry.status === "busy" && pidAlive(entry.busy_pid)) {
-        busy += 1;
+      if (entry.status === "busy") {
+        if (pidAlive(entry.busy_pid)) {
+          busy += 1;
+        } else {
+          deadBusy += 1;
+          idle += 1;
+        }
       } else {
         idle += 1;
       }
@@ -262,10 +364,11 @@ export function readPoolSnapshot(poolFile = POOL_FILE) {
       total: idle + busy,
       idle,
       busy,
+      deadBusy,
       mounts: [...mounts].sort(),
     };
   } catch {
-    return { exists: false, total: 0, idle: 0, busy: 0, mounts: [] };
+    return { exists: false, total: 0, idle: 0, busy: 0, deadBusy: 0, mounts: [] };
   }
 }
 
@@ -282,7 +385,6 @@ function normalizeComparePath(p, win32 = process.platform === "win32") {
   if (!s) return "";
   if (win32) {
     s = s.replace(/\//g, "\\");
-    // Collapse duplicate backslashes except UNC prefix
     if (s.startsWith("\\\\")) {
       s = "\\\\" + s.slice(2).replace(/\\+/g, "\\");
     } else {
@@ -311,8 +413,14 @@ export function matchMountedDir(targetDir, mounts) {
     isWinStyle,
   );
   const sep = isWinStyle ? "\\" : "/";
+  let bestMount = "";
+  let bestLen = -1;
+  let hasWildcard = false;
   for (const m of mounts) {
-    if (String(m).trim() === "*") return "*";
+    if (String(m).trim() === "*") {
+      hasWildcard = true;
+      continue;
+    }
     const canonMount = normalizeComparePath(
       isWinStyle && process.platform !== "win32" ? m : safeRealpath(m),
       isWinStyle,
@@ -320,10 +428,14 @@ export function matchMountedDir(targetDir, mounts) {
     if (!canonMount) continue;
     const prefix = canonMount.endsWith(sep) ? canonMount : canonMount + sep;
     if (canonTarget === canonMount || canonTarget.startsWith(prefix)) {
-      return m;
+      if (canonMount.length > bestLen) {
+        bestLen = canonMount.length;
+        bestMount = m;
+      }
     }
   }
-  return "";
+  if (bestMount) return bestMount;
+  return hasWildcard ? "*" : "";
 }
 
 export function isGeminiAppRunning() {
@@ -390,21 +502,109 @@ export function readContextTokensFromTranscript(transcriptPath) {
   }
 }
 
-function readDebounceState(statePath) {
+function readHookState(statePath) {
   try {
-    return JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (!statePath || !fs.existsSync(statePath)) return {};
+    return JSON.parse(fs.readFileSync(statePath, "utf8")) || {};
   } catch {
     return {};
   }
 }
 
-function writeDebounceState(statePath, data) {
+function writeHookState(statePath, data) {
+  if (!statePath) return;
   try {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
-    fs.writeFileSync(statePath, JSON.stringify(data), "utf8");
+    fs.writeFileSync(statePath, JSON.stringify(data, null, 2) + "\n", "utf8");
   } catch {
     // ignore
   }
+}
+
+function appendTriggerEvent(event, stateDir = resolveStateDir()) {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.appendFileSync(path.join(stateDir, "router_triggers.jsonl"), JSON.stringify(event) + "\n", "utf8");
+  } catch {
+    // ignore
+  }
+}
+
+export function hasGaDispatchedSince(activeTrigger, { transcriptPath = "", stateDir = resolveStateDir() } = {}) {
+  if (!activeTrigger || !activeTrigger.tsMs) return { dispatched: false, via: "" };
+  const sinceMs = Number(activeTrigger.tsMs) - 1000;
+
+  // 1. Check immediate MCP / CLI receipt in STATE_DIR/last_dispatch.json
+  const receiptFile = path.join(stateDir, "last_dispatch.json");
+  try {
+    if (fs.existsSync(receiptFile)) {
+      const rcpt = JSON.parse(fs.readFileSync(receiptFile, "utf8")) || {};
+      const rMs = Number(rcpt.ts_ms || (rcpt.ts ? Number(rcpt.ts) * 1000 : 0));
+      if (rMs >= sinceMs) {
+        return { dispatched: true, via: "state_receipt" };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Fallback: scan tail of transcript after initialByteOffset for gemini-app MCP call or gemini-app-run CLI
+  if (transcriptPath && fs.existsSync(transcriptPath)) {
+    let fd = null;
+    try {
+      const stat = fs.statSync(transcriptPath);
+      const startOffset =
+        typeof activeTrigger.transcriptOffset === "number" && activeTrigger.transcriptOffset >= 0
+          ? Math.min(activeTrigger.transcriptOffset, stat.size)
+          : Math.max(0, stat.size - 128 * 1024);
+      const readLen = stat.size - startOffset;
+      if (readLen > 0) {
+        const buf = Buffer.alloc(readLen);
+        fd = fs.openSync(transcriptPath, "r");
+        fs.readSync(fd, buf, 0, readLen, startOffset);
+        const tail = buf.toString("utf8");
+        for (const rawLine of tail.split("\n")) {
+          const ln = rawLine.trim();
+          if (!ln || !ln.startsWith("{")) continue;
+          // Ignore injected PreInvocation systemMessage lines themselves
+          if (ln.includes("[GA-AUTO") || ln.includes("[GA-WATCHDOG")) continue;
+          if (
+            (ln.includes('"ServerName":"gemini-app"') ||
+              ln.includes('"ServerName": "gemini-app"') ||
+              ln.includes("mcp_gemini-app_") ||
+              ln.includes("gemini-app-run")) &&
+            (ln.includes("TOOL") || ln.includes("call_mcp_tool") || ln.includes("dispatch") || ln.includes("run_command"))
+          ) {
+            return { dispatched: true, via: "transcript" };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return { dispatched: false, via: "" };
+}
+
+function readRecentDispatchError(sinceMs, stateDir = resolveStateDir()) {
+  const errFile = path.join(stateDir, "last_dispatch_error.json");
+  try {
+    if (!fs.existsSync(errFile)) return null;
+    const data = JSON.parse(fs.readFileSync(errFile, "utf8")) || {};
+    const eMs = Number(data.ts_ms || (data.ts ? Number(data.ts) * 1000 : 0));
+    if (eMs >= sinceMs - 1000) return data;
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export function inferProfile(text) {
@@ -434,6 +634,8 @@ export function decideRoute({
   if (RE_FORCE_LOCAL.test(text)) return { route: "A", heavy: false, profile: "", reason: "force_local", message: "" };
   if (RE_META_STATUS.test(text)) return { route: "A", heavy: false, profile: "", reason: "meta_status", message: "" };
   if (RE_SMALL_TALK_ONLY.test(text)) return { route: "A", heavy: false, profile: "", reason: "small_talk", message: "" };
+  if (RE_QUICK_LOCAL_OP.test(text)) return { route: "A", heavy: false, profile: "", reason: "quick_local_op", message: "" };
+  if (RE_BARE_SHORT_WHY.test(text)) return { route: "A", heavy: false, profile: "", reason: "bare_short_why", message: "" };
 
   const targetDir = cwd || workspacePaths[0] || "";
   const matchedMount = matchMountedDir(targetDir, pool?.mounts || []);
@@ -466,11 +668,13 @@ export function decideRoute({
       route: "FORCE_B",
       heavy,
       profile,
+      targetDir,
+      matchedMount,
       reason: "explicit_ga",
       message:
-        `[GA-AUTO·B档强制] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
-        `用户明确指定交 GA 后台：立刻用 gemini-app.dispatch_async(dir="${targetDir}"${profArg}${heavy ? ", heavy=true" : ""}) 异步派发` +
-        `（旧会话未刷新工具时用 run_command WaitMsBeforeAsync=500 后台跑 gemini-app-run），成品落盘、只收 ≤12 行路径清单，并用一行播报进度。`,
+        `[GA-AUTO·B档强制｜禁止跳过] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
+        `用户明确指定交 GA 后台：第 0 步必须立即调用 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${targetDir}"${profArg}${heavy ? ", heavy:true" : ""}}) 异步派发` +
+        `（旧会话未挂载 MCP 时用 run_command WaitMsBeforeAsync=500 跑 gemini-app-run），成品直接落盘、只收 ≤12 行路径清单并用一行播报进度（未派发将被 Stop Watchdog 拦截补派）。`,
     };
   }
 
@@ -507,11 +711,13 @@ export function decideRoute({
       route: "B",
       heavy: false,
       profile: mediaProfile,
+      targetDir,
+      matchedMount,
       reason: imageHit ? "ga_media_image" : "ga_media_audio_video",
       message:
-        `[GA-AUTO·B档媒体外包] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${mediaProfile}。` +
-        `优先走 ${mediaDesc}：立刻用 gemini-app.dispatch_async(dir="${targetDir}", profile="${mediaProfile}") 传极简主题与目标落盘路径` +
-        `（GA 自己读 .ga-brain 审美规范并落盘文件，只回 ≤12 行路径清单，反重力最后拿图/音频验收）。`,
+        `[GA-AUTO·B档媒体必派] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${mediaProfile}。` +
+        `【硬性双核调度】首步必须调用 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${targetDir}", profile:"${mediaProfile}"}) 走 ${mediaDesc}，` +
+        `传极简主题与目标落盘路径（GA 自己读 .ga-brain 规范并落盘文件，只回 ≤12 行路径清单，反重力最后拿成品验收；严禁本地静默绕过）。`,
     };
   }
 
@@ -522,12 +728,14 @@ export function decideRoute({
       route: "C",
       heavy,
       profile,
+      targetDir,
+      matchedMount,
       reason: contentHit ? "content_dual_core" : "dual_core_parallel",
       message:
-        `[GA-AUTO·C档双核并行] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
-        `检测到复合/内容/多媒体任务：优先拆出 1~${maxParallel} 路重活（联网调研/资料脱水/Nano Banana 生图/Lyria BGM/初稿自检/多版原型/排查单测）` +
-        `用 gemini-app.dispatch_async(dir="${targetDir}"${profArg}${heavy ? ", heavy=true" : ""}) 并发甩进 GA 后台${heavyTag}；` +
-        `反重力 0 阻塞专注前台定调/交互展示/存草稿留页与终验，收 ≤12 行路径清单后合流，仅用一行告知用户后台分工。`,
+        `[GA-AUTO·C档双核并行必派] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
+        `【硬性双核调度】首轮必须拆出 1~${maxParallel} 路后台重活（联网调研/资料脱水/Nano Banana 生图/Lyria BGM/初稿自检/多版原型/排查单测）` +
+        `通过 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${targetDir}"${profArg}${heavy ? ", heavy:true" : ""}}) 并发甩进 GA 后台${heavyTag}；` +
+        `反重力 0 阻塞同步做前台定调与终验，收 ≤12 行路径清单合流，仅用一行播报分工（漏派将被 Watchdog 记录并追问纠偏）。`,
     };
   }
 
@@ -537,10 +745,12 @@ export function decideRoute({
       route: "B",
       heavy,
       profile,
+      targetDir,
+      matchedMount,
       reason: shortDiagHit ? "short_diag_or_research" : computeHit ? "compute_heavy" : "high_context_offload",
       message:
-        `[GA-AUTO·B档后台分流] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
-        `命中 GA 高杠杆重算区：立刻用 gemini-app.dispatch_async(dir="${targetDir}"${profArg}${heavy ? ", heavy=true" : ""}) 异步派给 GA 后台执行${heavyTag}` +
+        `[GA-AUTO·B档后台分流必派] 目录已挂(${matchedMount})｜${slotInfo}${ctxTag}｜外脑=${profile}。` +
+        `【硬性双核调度】命中 GA 高杠杆重算区：首步请调用 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${targetDir}"${profArg}${heavy ? ", heavy:true" : ""}}) 异步派给 GA 后台执行${heavyTag}` +
         `（旧会话未刷新工具时用 run_command WaitMsBeforeAsync=500 跑 gemini-app-run），产物落盘只回 ≤12 行清单，反重力负责一行播报与真机验收。`,
     };
   }
@@ -548,70 +758,344 @@ export function decideRoute({
   return { route: "A", heavy: false, profile: "", reason: "default_local", message: "" };
 }
 
-function main() {
-  let raw = "";
-  try {
-    raw = fs.readFileSync(0, "utf8");
-  } catch {
-    process.stdout.write('{"injectSteps":[]}');
-    return;
+export function evaluateMidTurnWatchdog({
+  activeTrigger,
+  transcriptPath = "",
+  pool,
+  appRunning,
+  stateDir = resolveStateDir(),
+  nowMs = Date.now(),
+}) {
+  if (!activeTrigger || activeTrigger.reconciled || activeTrigger.nudged) {
+    return { shouldInject: false, shouldHeal: false, healReason: "", message: "" };
   }
-  if (!raw.trim()) {
-    process.stdout.write('{"injectSteps":[]}');
+  if (nowMs - Number(activeTrigger.tsMs || 0) > ACTIVE_TRIGGER_TTL_MS) {
+    return { shouldInject: false, shouldHeal: false, healReason: "", message: "" };
+  }
+
+  const check = hasGaDispatchedSince(activeTrigger, { transcriptPath, stateDir });
+  if (check.dispatched) {
+    return { shouldInject: false, shouldHeal: false, healReason: "", message: "", dispatchedVia: check.via };
+  }
+
+  const recentErr = readRecentDispatchError(Number(activeTrigger.tsMs || 0), stateDir);
+  if (recentErr) {
+    return {
+      shouldInject: false,
+      shouldHeal: true,
+      healReason: `mid_turn_dispatch_err_${recentErr.returncode || "unknown"}`,
+      message: "",
+    };
+  }
+
+  if (!appRunning) {
+    return { shouldInject: false, shouldHeal: false, healReason: "", message: "" };
+  }
+
+  if (!pool || pool.idle <= 0 || pool.deadBusy > 0) {
+    return {
+      shouldInject: false,
+      shouldHeal: true,
+      healReason: "mid_turn_pool_stalled",
+      message: "",
+    };
+  }
+
+  const profArg = activeTrigger.profile ? `, profile:"${activeTrigger.profile}"` : "";
+  const heavyArg = activeTrigger.heavy ? ", heavy:true" : "";
+  return {
+    shouldInject: true,
+    shouldHeal: false,
+    healReason: "",
+    message:
+      `[GA-WATCHDOG·漏跑实时纠偏] 本轮已触发 ${activeTrigger.route} 档（外脑=${activeTrigger.profile || "code"}，GA 空闲 ${pool.idle}/${pool.total} 槽），但首步未检测到 gemini-app 派发回执！` +
+      `若非 ≤15 秒单行微调或等待用户确认，请立刻调用 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${activeTrigger.targetDir}"${profArg}${heavyArg}}) 把重活派给 GA 后台，禁止静默吞单。`,
+  };
+}
+
+export function reconcileTurnOnStop({
+  activeTrigger,
+  payload = {},
+  pool,
+  appRunning,
+  stateDir = resolveStateDir(),
+  nowMs = Date.now(),
+}) {
+  if (!activeTrigger || activeTrigger.reconciled) {
+    return { output: { decision: "allow" }, reconcileEvent: null, shouldHeal: false, healReason: "", markReconciled: false };
+  }
+  if (nowMs - Number(activeTrigger.tsMs || 0) > ACTIVE_TRIGGER_TTL_MS) {
+    return { output: { decision: "allow" }, reconcileEvent: null, shouldHeal: false, healReason: "", markReconciled: true };
+  }
+
+  const transcriptPath = payload.transcriptPath || "";
+  const check = hasGaDispatchedSince(activeTrigger, { transcriptPath, stateDir });
+  const nowSec = Math.round(nowMs / 10) / 100;
+  const iso = new Date(nowMs).toISOString();
+  const model = String(payload.modelName || "");
+
+  if (check.dispatched) {
+    return {
+      output: { decision: "allow" },
+      markReconciled: true,
+      shouldHeal: false,
+      healReason: "",
+      reconcileEvent: {
+        type: "reconcile",
+        trigger_id: activeTrigger.triggerId,
+        ts: nowSec,
+        iso,
+        conv_id: activeTrigger.convId || payload.conversationId || "",
+        route: activeTrigger.route,
+        profile: activeTrigger.profile,
+        outcome: "dispatched",
+        via: check.via,
+        model,
+      },
+    };
+  }
+
+  const recentErr = readRecentDispatchError(Number(activeTrigger.tsMs || 0), stateDir);
+  let missReason = "model_bypassed";
+  let shouldHeal = false;
+  if (recentErr) {
+    missReason = `dispatch_error_code_${recentErr.returncode || "unknown"}`;
+    shouldHeal = true;
+  } else if (!appRunning) {
+    missReason = "app_closed";
+  } else if (!pool || pool.idle <= 0) {
+    missReason = "pool_busy";
+    shouldHeal = true;
+  }
+
+  const canForceContinue =
+    activeTrigger.route === "FORCE_B" &&
+    !activeTrigger.forcedContinue &&
+    missReason === "model_bypassed" &&
+    !payload.continuationActive &&
+    String(payload.terminationReason || "NO_TOOL_CALL") === "NO_TOOL_CALL";
+
+  if (canForceContinue) {
+    const profArg = activeTrigger.profile ? `, profile:"${activeTrigger.profile}"` : "";
+    return {
+      output: {
+        decision: "continue",
+        reason:
+          `[GA-WATCHDOG·强制补派拦截] 用户明确要求交给 Gemini App (GA) 后台执行，但本轮尚未调用 gemini-app.dispatch_async！` +
+          `请立即调用 call_mcp_tool(ServerName="gemini-app", ToolName="dispatch_async", Arguments={dir:"${activeTrigger.targetDir}"${profArg}}) 完成派发后再结束回复。`,
+      },
+      markReconciled: false,
+      markForcedContinue: true,
+      shouldHeal: false,
+      healReason: "",
+      reconcileEvent: {
+        type: "reconcile",
+        trigger_id: activeTrigger.triggerId,
+        ts: nowSec,
+        iso,
+        conv_id: activeTrigger.convId || payload.conversationId || "",
+        route: activeTrigger.route,
+        profile: activeTrigger.profile,
+        outcome: "forced_continue",
+        miss_reason: missReason,
+        model,
+      },
+    };
+  }
+
+  return {
+    output: { decision: "allow" },
+    markReconciled: true,
+    shouldHeal,
+    healReason: shouldHeal ? `stop_${missReason}` : "",
+    reconcileEvent: {
+      type: "reconcile",
+      trigger_id: activeTrigger.triggerId,
+      ts: nowSec,
+      iso,
+      conv_id: activeTrigger.convId || payload.conversationId || "",
+      route: activeTrigger.route,
+      profile: activeTrigger.profile,
+      outcome: "missed",
+      miss_reason: missReason,
+      model,
+    },
+  };
+}
+
+function handleStopEvent(payload, emit) {
+  const artifactDir = payload.artifactDirectoryPath || "";
+  const statePath = artifactDir ? path.join(artifactDir, "scratch", ".ga_router_hook_state.json") : "";
+  const hookState = readHookState(statePath);
+  const activeTrigger = hookState.activeTrigger;
+  if (!activeTrigger || activeTrigger.reconciled) {
+    emit({ decision: "allow" });
     return;
   }
 
-  let payload;
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    process.stdout.write('{"injectSteps":[]}');
-    return;
-  }
+  const stateDir = resolveStateDir();
+  const pool = readPoolSnapshot(path.join(stateDir, "conv_pool.json"));
+  const appRunning = isGeminiAppRunning();
+  const res = reconcileTurnOnStop({
+    activeTrigger,
+    payload,
+    pool,
+    appRunning,
+    stateDir,
+  });
 
-  if (Number(payload.invocationNum || 0) !== 0) {
-    process.stdout.write('{"injectSteps":[]}');
+  if (res.reconcileEvent) {
+    appendTriggerEvent(res.reconcileEvent, stateDir);
+  }
+  if (res.shouldHeal) {
+    spawnAutoHealIfNeeded({
+      targetDir: activeTrigger.targetDir || payload.cwd || "",
+      reason: res.healReason || "stop_watchdog",
+      stateDir,
+    });
+  }
+  if (statePath && res.markReconciled) {
+    writeHookState(statePath, {
+      ...hookState,
+      activeTrigger: { ...activeTrigger, reconciled: true, reconciledAt: Date.now() },
+    });
+  } else if (statePath && res.markForcedContinue) {
+    writeHookState(statePath, {
+      ...hookState,
+      activeTrigger: { ...activeTrigger, forcedContinue: true, forcedAt: Date.now() },
+    });
+  }
+  emit(res.output);
+}
+
+function handlePreInvocationEvent(payload, emit) {
+  const invNum = Number(payload.invocationNum || 0);
+  const artifactDir = payload.artifactDirectoryPath || "";
+  const convId = payload.conversationId || "unknown";
+  const statePath = artifactDir ? path.join(artifactDir, "scratch", ".ga_router_hook_state.json") : "";
+  const stateDir = resolveStateDir();
+  const poolFile = path.join(stateDir, "conv_pool.json");
+
+  // Mid-turn Watchdog check on invocationNum === 1 (zero loop: fires at most once per turn)
+  if (invNum >= 1) {
+    if (invNum === 1 && statePath) {
+      const hookState = readHookState(statePath);
+      const activeTrigger = hookState.activeTrigger;
+      if (activeTrigger && !activeTrigger.reconciled && !activeTrigger.nudged) {
+        const pool = readPoolSnapshot(poolFile);
+        const appRunning = isGeminiAppRunning();
+        const wd = evaluateMidTurnWatchdog({
+          activeTrigger,
+          transcriptPath: payload.transcriptPath || "",
+          pool,
+          appRunning,
+          stateDir,
+        });
+        if (wd.dispatchedVia) {
+          writeHookState(statePath, {
+            ...hookState,
+            activeTrigger: { ...activeTrigger, nudged: true, verifiedMidTurn: wd.dispatchedVia },
+          });
+          emit({ injectSteps: [] });
+          return;
+        }
+        if (wd.shouldHeal) {
+          spawnAutoHealIfNeeded({
+            targetDir: activeTrigger.targetDir || payload.cwd || "",
+            reason: wd.healReason || "mid_turn_heal",
+            stateDir,
+          });
+        }
+        if (wd.shouldInject && wd.message) {
+          writeHookState(statePath, {
+            ...hookState,
+            activeTrigger: { ...activeTrigger, nudged: true, nudgedAt: Date.now() },
+          });
+          emit({
+            injectSteps: [{ systemMessage: { systemMessage: wd.message } }],
+          });
+          return;
+        }
+      }
+    }
+    emit({ injectSteps: [] });
     return;
   }
 
   const inputText = String(payload.lastUserInput || "").trim();
   if (!inputText) {
-    process.stdout.write('{"injectSteps":[]}');
+    emit({ injectSteps: [] });
     return;
   }
 
   const cfg = loadRouterConfig();
-  const artifactDir = payload.artifactDirectoryPath || "";
-  const convId = payload.conversationId || "unknown";
   const stepKey = `${convId}:${payload.initialNumSteps ?? 0}:${inputText.slice(0, 48)}`;
-  const statePath = artifactDir ? path.join(artifactDir, "scratch", ".ga_router_hook_state.json") : "";
-  if (statePath) {
-    const prev = readDebounceState(statePath);
-    if (prev.lastStepKey === stepKey) {
-      process.stdout.write('{"injectSteps":[]}');
-      return;
-    }
+  const prevHookState = readHookState(statePath);
+  if (statePath && prevHookState.lastStepKey === stepKey) {
+    emit({ injectSteps: [] });
+    return;
+  }
+
+  // If Stop just issued a forcedContinue on this exact user turn, keep the existing activeTrigger until final Stop
+  if (
+    prevHookState.activeTrigger &&
+    !prevHookState.activeTrigger.reconciled &&
+    prevHookState.activeTrigger.forcedContinue &&
+    prevHookState.lastUserInput === inputText
+  ) {
+    emit({ injectSteps: [] });
+    return;
+  }
+
+  // Reconcile any unclosed trigger from a prior turn that skipped Stop (e.g., user canceled)
+  if (prevHookState.activeTrigger && !prevHookState.activeTrigger.reconciled) {
+    const oldTrig = prevHookState.activeTrigger;
+    const oldCheck = hasGaDispatchedSince(oldTrig, { transcriptPath: payload.transcriptPath || "", stateDir });
+    appendTriggerEvent(
+      {
+        type: "reconcile",
+        trigger_id: oldTrig.triggerId,
+        ts: Math.round(Date.now() / 10) / 100,
+        iso: new Date().toISOString(),
+        conv_id: oldTrig.convId || convId,
+        route: oldTrig.route,
+        profile: oldTrig.profile,
+        outcome: oldCheck.dispatched ? "dispatched" : "missed",
+        miss_reason: oldCheck.dispatched ? "" : "turn_interrupted_or_bypassed",
+        model: String(payload.modelName || ""),
+      },
+      stateDir,
+    );
   }
 
   const updateNotice = RE_SMALL_TALK_ONLY.test(inputText) ? "" : maybeCheckAndBuildUpdateNotice();
 
-  const pool = readPoolSnapshot(POOL_FILE);
+  const pool = readPoolSnapshot(poolFile);
+  if (pool.deadBusy > 0) {
+    spawnAutoHealIfNeeded({
+      targetDir: payload.cwd || "",
+      reason: "dead_busy_lease_detected",
+      stateDir,
+    });
+  }
+
   if (!pool.exists || pool.total === 0) {
     if (updateNotice) {
-      process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] }));
+      emit({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] });
       return;
     }
-    process.stdout.write('{"injectSteps":[]}');
+    emit({ injectSteps: [] });
     return;
   }
 
   const targetDir = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : "") || "";
-  if (!matchMountedDir(targetDir, pool.mounts)) {
+  const matchedMount = matchMountedDir(targetDir, pool.mounts);
+  if (!matchedMount) {
     if (updateNotice) {
-      process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] }));
+      emit({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] });
       return;
     }
-    process.stdout.write('{"injectSteps":[]}');
+    emit({ injectSteps: [] });
     return;
   }
 
@@ -630,19 +1114,125 @@ function main() {
 
   const finalMessage = [decision.message, updateNotice].filter(Boolean).join("\n");
   if (!finalMessage) {
-    process.stdout.write('{"injectSteps":[]}');
+    if (statePath) {
+      writeHookState(statePath, {
+        lastStepKey: stepKey,
+        lastUserInput: inputText,
+        route: "A",
+        at: Date.now(),
+        activeTrigger: null,
+      });
+    }
+    emit({ injectSteps: [] });
     return;
   }
 
-  if (statePath) {
-    writeDebounceState(statePath, { lastStepKey: stepKey, route: decision.route, at: Date.now() });
+  let activeTrigger = null;
+  if (decision.route === "B" || decision.route === "C" || decision.route === "FORCE_B") {
+    const nowMs = Date.now();
+    const triggerId = `tr-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    let transcriptOffset = 0;
+    try {
+      if (payload.transcriptPath && fs.existsSync(payload.transcriptPath)) {
+        transcriptOffset = fs.statSync(payload.transcriptPath).size;
+      }
+    } catch {
+      transcriptOffset = 0;
+    }
+    activeTrigger = {
+      triggerId,
+      convId,
+      tsMs: nowMs,
+      route: decision.route,
+      profile: decision.profile || "code",
+      heavy: Boolean(decision.heavy),
+      reason: decision.reason,
+      targetDir,
+      matchedMount,
+      transcriptOffset,
+      nudged: false,
+      forcedContinue: false,
+      reconciled: false,
+    };
+    appendTriggerEvent(
+      {
+        type: "trigger",
+        trigger_id: triggerId,
+        ts: Math.round(nowMs / 10) / 100,
+        iso: new Date(nowMs).toISOString(),
+        conv_id: convId,
+        route: decision.route,
+        profile: activeTrigger.profile,
+        heavy: activeTrigger.heavy,
+        reason: decision.reason,
+        target_dir: targetDir,
+        mount_dir: matchedMount,
+        pool_idle: pool.idle,
+        pool_total: pool.total,
+        model: String(payload.modelName || ""),
+      },
+      stateDir,
+    );
   }
 
-  process.stdout.write(
-    JSON.stringify({
-      injectSteps: [{ systemMessage: { systemMessage: finalMessage } }],
-    }),
-  );
+  if (statePath) {
+    writeHookState(statePath, {
+      lastStepKey: stepKey,
+      lastUserInput: inputText,
+      route: decision.route,
+      at: Date.now(),
+      activeTrigger,
+    });
+  }
+
+  emit({
+    injectSteps: [{ systemMessage: { systemMessage: finalMessage } }],
+  });
+}
+
+function main() {
+  const cliEvent = String(process.argv[2] || "").trim();
+  const isStopCli = cliEvent.toLowerCase() === "stop";
+  let emitted = false;
+  const emitOnce = (obj) => {
+    if (emitted) return;
+    emitted = true;
+    process.stdout.write(JSON.stringify(obj));
+  };
+  const emitFallback = (stopMode = isStopCli) => {
+    emitOnce(stopMode ? { decision: "allow" } : { injectSteps: [] });
+  };
+
+  try {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(0, "utf8");
+    } catch {
+      emitFallback();
+      return;
+    }
+    if (!raw.trim()) {
+      emitFallback();
+      return;
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      emitFallback();
+      return;
+    }
+
+    const eventName = String(payload.hookEventName || cliEvent || "PreInvocation");
+    if (eventName === "Stop" || isStopCli) {
+      handleStopEvent(payload, emitOnce);
+      return;
+    }
+    handlePreInvocationEvent(payload, emitOnce);
+  } catch {
+    emitFallback();
+  }
 }
 
 const isMain = (() => {

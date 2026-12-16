@@ -2513,6 +2513,42 @@ def cmd_run(args) -> int:
 
     leased_conv_id: str | None = None
     my_pid = os.getpid()
+
+    # 记录实时派发回执（供 ga-auto-router Watchdog 闭环核对触发->派发命中），并自动巡检挂载目录 100k 备份上限缓存
+    try:
+        now_receipt = time.time()
+        receipt_obj = {
+            "ts": round(now_receipt, 3),
+            "ts_ms": int(now_receipt * 1000),
+            "iso": datetime.datetime.now().isoformat(timespec="seconds"),
+            "mode": "cli",
+            "task_id": task_id,
+            "dir": str(project_dir),
+            "mount_dir": mount_dir or str(project_dir),
+            "pid": my_pid,
+        }
+        tmp_rcpt = STATE_DIR / f".last_dispatch.{my_pid}.tmp"
+        tmp_rcpt.write_text(json.dumps(receipt_obj, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp_rcpt.replace(STATE_DIR / "last_dispatch.json")
+    except Exception:
+        pass
+
+    if mount_dir and mount_dir != "*" and Path(mount_dir).is_dir():
+        try:
+            from cache_cleaner import ensure_mount_under_limit
+            c_res = ensure_mount_under_limit(
+                project_dir,
+                active_dir=project_dir,
+                mount_override=mount_dir,
+                state_dir=STATE_DIR,
+            )
+            if int(c_res.get("files_freed") or 0) > 0:
+                eprint(
+                    f"[gemini-app-run] 自动缓存清理：{mount_dir} 释放 {c_res['files_freed']:,} 个陈旧缓存文件 "
+                    f"({c_res.get('before_files', 0):,} -> {c_res.get('after_files', 0):,})，防止触发 100,000 文件备份弹窗。"
+                )
+        except Exception as exc:
+            eprint(f"[gemini-app-run] 提示：预检缓存清理跳过 ({exc})")
     def handle_signal(signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)

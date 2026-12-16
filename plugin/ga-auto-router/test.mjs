@@ -1,16 +1,36 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { compareSemver, decideRoute, evaluateUpdateReminder, matchMountedDir } from "./hook.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  compareSemver,
+  decideRoute,
+  evaluateMidTurnWatchdog,
+  evaluateUpdateReminder,
+  hasGaDispatchedSince,
+  matchMountedDir,
+  reconcileTurnOnStop,
+  spawnAutoHealIfNeeded,
+} from "./hook.mjs";
 
-const MOCK_POOL = { exists: true, total: 4, idle: 4, busy: 0, mounts: ["/Users/demo/workspace"] };
+const MOCK_POOL = { exists: true, total: 4, idle: 4, busy: 0, deadBusy: 0, mounts: ["/Users/demo/workspace"] };
 const CWD = "/Users/demo/workspace/my-app";
 
-// 1. Tier A (silent): quick Q&A, meta commands, privileged ops, explicit local override
+// 1. Tier A (silent): quick Q&A, bare why, quick local git/shell ops, meta commands, privileged ops, explicit local override
 for (const text of [
   "你好",
   "thanks",
   "1+1=?",
+  "这个是为社么",
+  "这个是为什么？",
+  "什么意思",
+  "git status",
+  "git diff",
+  "看看 git 状态",
+  "推到 github",
   "看下双核战报",
+  "清理缓存",
   "我要英文的",
   "switch sidebar titles to English",
   "git push origin main",
@@ -106,11 +126,12 @@ assert.equal(shortPriceRes.profile, "research");
 // Pure browser login / screenshot stays Tier A
 assert.equal(decideRoute({ inputText: "打开网页登录账号", cwd: CWD, pool: MOCK_POOL, appRunning: true }).route, "A");
 
-// 8. Cross-platform Windows drive-letter case & root matching
-assert.equal(matchMountedDir("e:\\code\\my-app", ["E:\\Code"]), "E:\\Code");
+// 8. Cross-platform Windows drive-letter case, deepest mount & root matching
+assert.equal(matchMountedDir("e:\\code\\my-app", ["E:\\", "E:\\Code"]), "E:\\Code");
 assert.equal(matchMountedDir("E:\\Code", ["e:\\code\\"]), "e:\\code\\");
 assert.equal(matchMountedDir("E:\\Code\\sub\\proj", ["E:\\"]), "E:\\");
 assert.equal(matchMountedDir("D:\\Other\\proj", ["E:\\Code"]), "");
+assert.equal(matchMountedDir("E:\\Any\\Proj", ["*", "E:\\Any"]), "E:\\Any");
 assert.equal(matchMountedDir("E:\\Any\\Proj", ["*"]), "*");
 
 // 9. Update/smoke prompts stay Tier A (Antigravity foreground) + semver reminder cooldown
@@ -127,14 +148,12 @@ assert.equal(evaluateUpdateReminder({ localVersion: "2.2.0", cache: { latestVers
 const notify1 = evaluateUpdateReminder({ localVersion: "2.1.0", cache: { latestVersion: "2.2.0" }, nowMs: now });
 assert.equal(notify1.shouldNotify, true);
 assert.ok(notify1.notice.includes("v2.2.0"));
-// Cooldown suppresses within 24h for same version
 const notify2 = evaluateUpdateReminder({
   localVersion: "2.1.0",
   cache: { latestVersion: "2.2.0", lastNotifiedAt: now - 3600_000, lastNotifiedVersion: "2.2.0" },
   nowMs: now,
 });
 assert.equal(notify2.shouldNotify, false);
-// Newer version breaks cooldown immediately
 const notify3 = evaluateUpdateReminder({
   localVersion: "2.1.0",
   cache: { latestVersion: "2.3.0", lastNotifiedAt: now - 3600_000, lastNotifiedVersion: "2.2.0" },
@@ -142,4 +161,113 @@ const notify3 = evaluateUpdateReminder({
 });
 assert.equal(notify3.shouldNotify, true);
 
-console.log("ALL PORTABLE GA-AUTO-ROUTER TESTS PASSED!");
+// 10. Closed-loop Watchdog: trigger -> mid-turn nudge -> Stop reconciliation (dispatched vs missed vs FORCE_B block)
+const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "ga-watchdog-test-"));
+try {
+  const trig = {
+    triggerId: "tr-test-1",
+    convId: "conv-1",
+    tsMs: now,
+    route: "B",
+    profile: "research",
+    heavy: true,
+    targetDir: CWD,
+    nudged: false,
+    reconciled: false,
+  };
+
+  // No dispatch yet + healthy pool -> mid-turn Watchdog injects corrective nudge
+  const wd1 = evaluateMidTurnWatchdog({
+    activeTrigger: trig,
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 3000,
+  });
+  assert.equal(wd1.shouldInject, true);
+  assert.ok(wd1.message.includes("GA-WATCHDOG"));
+
+  // Stop without dispatch -> records missed + model_bypassed
+  const stopMiss = reconcileTurnOnStop({
+    activeTrigger: trig,
+    payload: { modelName: "claude-opus", terminationReason: "NO_TOOL_CALL" },
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 5000,
+  });
+  assert.equal(stopMiss.output.decision, "allow");
+  assert.equal(stopMiss.reconcileEvent.outcome, "missed");
+  assert.equal(stopMiss.reconcileEvent.miss_reason, "model_bypassed");
+
+  // FORCE_B bypassed -> Stop blocks termination once with decision: "continue", and never loops when forcedContinue is true
+  const forceTrig = { ...trig, triggerId: "tr-force-1", route: "FORCE_B", forcedContinue: false };
+  const stopForce = reconcileTurnOnStop({
+    activeTrigger: forceTrig,
+    payload: { modelName: "gemini-4-carbon", terminationReason: "NO_TOOL_CALL", continuationActive: false },
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 5000,
+  });
+  assert.equal(stopForce.output.decision, "continue");
+  assert.equal(stopForce.markForcedContinue, true);
+  assert.equal(stopForce.reconcileEvent.outcome, "forced_continue");
+
+  const stopForceSecond = reconcileTurnOnStop({
+    activeTrigger: { ...forceTrig, forcedContinue: true },
+    payload: { modelName: "gemini-4-carbon", terminationReason: "NO_TOOL_CALL", continuationActive: false },
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 5500,
+  });
+  assert.equal(stopForceSecond.output.decision, "allow");
+  assert.equal(stopForceSecond.markReconciled, true);
+
+  // spawnAutoHealIfNeeded with non-existent python binary must never throw unhandled ENOENT on nextTick
+  spawnAutoHealIfNeeded({
+    targetDir: CWD,
+    reason: "test_enoent_guard",
+    stateDir: tmpState,
+    pythonBin: "/nonexistent/python-enoent-test-bin",
+  });
+
+  // Code 13 dispatch error -> triggers shouldHeal: true + dispatch_error_code_13
+  fs.writeFileSync(
+    path.join(tmpState, "last_dispatch_error.json"),
+    JSON.stringify({ ts_ms: now + 1000, returncode: 13, error: "pool busy" }),
+    "utf8",
+  );
+  const stopErr = reconcileTurnOnStop({
+    activeTrigger: trig,
+    payload: { modelName: "gemini-4-neon" },
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 6000,
+  });
+  assert.equal(stopErr.shouldHeal, true);
+  assert.equal(stopErr.reconcileEvent.miss_reason, "dispatch_error_code_13");
+
+  // Once last_dispatch.json receipt exists -> hasGaDispatchedSince === true & Stop reconciles "dispatched"
+  fs.writeFileSync(
+    path.join(tmpState, "last_dispatch.json"),
+    JSON.stringify({ ts_ms: now + 2000, mode: "async", dir: CWD }),
+    "utf8",
+  );
+  assert.equal(hasGaDispatchedSince(trig, { stateDir: tmpState }).dispatched, true);
+  const stopHit = reconcileTurnOnStop({
+    activeTrigger: trig,
+    payload: { modelName: "gemini-4-neon" },
+    pool: MOCK_POOL,
+    appRunning: true,
+    stateDir: tmpState,
+    nowMs: now + 7000,
+  });
+  assert.equal(stopHit.reconcileEvent.outcome, "dispatched");
+} finally {
+  fs.rmSync(tmpState, { recursive: true, force: true });
+}
+
+console.log("ALL PORTABLE GA-AUTO-ROUTER & WATCHDOG TESTS PASSED!");

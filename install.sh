@@ -44,6 +44,8 @@ cp "$SCRIPT_DIR/VERSION" "$TURBO_HOME/VERSION"
 cp "$SCRIPT_DIR/core/gemini-app-run" "$TURBO_HOME/core/gemini-app-run"
 cp "$SCRIPT_DIR/core/ax_helper.swift" "$TURBO_HOME/core/ax_helper.swift"
 cp "$SCRIPT_DIR/core/platform_utils.py" "$TURBO_HOME/core/platform_utils.py"
+cp "$SCRIPT_DIR/core/cache_cleaner.py" "$TURBO_HOME/core/cache_cleaner.py"
+cp "$SCRIPT_DIR/core/auto_heal.py" "$TURBO_HOME/core/auto_heal.py"
 cp "$SCRIPT_DIR/core/run_status.py" "$TURBO_HOME/core/run_status.py"
 cp "$SCRIPT_DIR/core/mcp_server.py" "$TURBO_HOME/core/mcp_server.py"
 cp "$SCRIPT_DIR/ag-turbo" "$TURBO_HOME/ag-turbo"
@@ -60,6 +62,7 @@ cp "$SCRIPT_DIR/skills/gemini-app/SKILL.md" "$TURBO_HOME/skills/gemini-app/SKILL
 cp "$SCRIPT_DIR/skills/gemini-app/SKILL.md" "$SKILL_DIR/SKILL.md"
 
 chmod +x "$TURBO_HOME/core/gemini-app-run" "$TURBO_HOME/core/mcp_server.py" \
+         "$TURBO_HOME/core/cache_cleaner.py" "$TURBO_HOME/core/auto_heal.py" \
          "$TURBO_HOME/ag-turbo" "$TURBO_HOME/doctor.sh" "$TURBO_HOME/uninstall.sh" \
          "$TURBO_HOME/tools/conv-cli/conv-cli.mjs" "$TURBO_HOME/tools/smoke_test.py" \
          "$TURBO_HOME/tools/update-check.mjs"

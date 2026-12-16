@@ -7,6 +7,13 @@
         "command": "./hook.sh PreInvocation",
         "timeout": 8
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hook.sh Stop",
+        "timeout": 8
+      }
     ]
   }
 }

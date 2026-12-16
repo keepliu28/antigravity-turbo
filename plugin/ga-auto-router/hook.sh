@@ -1,11 +1,15 @@
 #!/bin/sh
-# ga-auto-router PreInvocation hook launcher (fail-open, zero hang).
+# ga-auto-router PreInvocation + Stop hook launcher (fail-open, zero hang).
 
 EVENT="${1:-PreInvocation}"
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 fallback() {
-  printf '%s' '{"injectSteps":[]}'
+  if [ "$EVENT" = "Stop" ]; then
+    printf '%s' '{"decision":"allow"}'
+  else
+    printf '%s' '{"injectSteps":[]}'
+  fi
   exit 0
 }
 

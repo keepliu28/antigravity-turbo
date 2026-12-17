@@ -26,6 +26,96 @@ const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_NOTIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const AUTO_HEAL_COOLDOWN_MS = 45 * 1000;
 const ACTIVE_TRIGGER_TTL_MS = 20 * 60 * 1000;
+const PROACTIVE_RADAR_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+
+export function buildProactiveRadarNotice({
+  stateDir = resolveStateDir(),
+  nowMs = Date.now(),
+  appRunning = false,
+} = {}) {
+  if (process.env.GA_ROUTER_NO_RADAR === "1") return "";
+  const findings = [];
+  const cutoffSec = (nowMs - 24 * 60 * 60 * 1000) / 1000;
+
+  // 1. Recent dispatch failure rate / p95 latency regression in helper_metrics.jsonl (tail-read <=32KB to stay <5ms)
+  try {
+    const hm = path.join(stateDir, "helper_metrics.jsonl");
+    if (fs.existsSync(hm)) {
+      const st = fs.statSync(hm);
+      const readLen = Math.min(st.size, 32768);
+      let rawText = "";
+      if (readLen > 0) {
+        const fd = fs.openSync(hm, "r");
+        try {
+          const buf = Buffer.alloc(readLen);
+          fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+          rawText = buf.toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      const lines = rawText.trim().split(/\r?\n/).slice(-40);
+      const dispatches = [];
+      for (const ln of lines) {
+        try {
+          const r = JSON.parse(ln);
+          if (r.subcmd === "dispatch" && Number(r.ts || 0) >= cutoffSec) dispatches.push(r);
+        } catch {}
+      }
+      const recent = dispatches.slice(-10);
+      if (recent.length >= 4) {
+        const fails = recent.filter((r) => !r.ok).length;
+        const durs = recent.map((r) => Number(r.duration_sec || 0)).sort((a, b) => a - b);
+        const median = durs[Math.floor(durs.length / 2)] || 0;
+        if (fails >= 2) {
+          findings.push(`近${recent.length}次GA派发失败${fails}次(>${Math.round((fails * 100) / recent.length)}%)`);
+        } else if (median >= 4.0) {
+          findings.push(`GA派发中位耗时${median.toFixed(1)}s偏慢(目标<1.5s)`);
+        }
+      }
+    }
+  } catch {}
+
+  // 2. Mounted root approaching 100k backup limit
+  try {
+    const mc = path.join(stateDir, "mount_file_counts.json");
+    if (fs.existsSync(mc)) {
+      const data = JSON.parse(fs.readFileSync(mc, "utf8")) || {};
+      for (const entry of Object.values(data)) {
+        const cnt = Number(entry?.total_files || 0);
+        if (cnt >= 72000) {
+          findings.push(`挂载目录文件数达${cnt}(逼近100k红线)`);
+          break;
+        }
+      }
+    }
+  } catch {}
+
+  // 3. Resident 100x micro-kernel daemon offline on macOS while Gemini.app is running
+  if (process.platform === "darwin" && appRunning) {
+    const sock = process.env.GEMINI_DESKTOP_SOCKET || path.join(os.homedir(), ".local", "state", "gemini-desktop", "bridge.sock");
+    if (!fs.existsSync(sock)) {
+      findings.push("共享常驻微内核bridge.sock离线(跨宿主将退回冷启动与独立TCC授权)");
+    }
+  }
+
+  if (findings.length === 0) return "";
+
+  const sig = findings.join("|");
+  const stampFile = path.join(stateDir, "proactive_radar_stamp.json");
+  try {
+    if (fs.existsSync(stampFile)) {
+      const prev = JSON.parse(fs.readFileSync(stampFile, "utf8")) || {};
+      if (prev.sig === sig && nowMs - Number(prev.tsMs || 0) < PROACTIVE_RADAR_COOLDOWN_MS) {
+        return "";
+      }
+    }
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(stampFile, JSON.stringify({ sig, tsMs: nowMs, findings }) + "\n", "utf8");
+  } catch {}
+
+  return `[PROACTIVE-RADAR·主动异常巡检] 自动嗅探到 ${findings.length} 项运行态隐患：${findings.join("；")}。请勿等用户发现，在推进当前任务时顺手主动体检/修复并在回复中一句点明。`;
+}
 
 function parseSemver(ver) {
   const m = String(ver || "")
@@ -1100,6 +1190,9 @@ function handlePreInvocationEvent(payload, emit) {
   }
 
   const appRunning = isGeminiAppRunning();
+  const radarNotice = RE_SMALL_TALK_ONLY.test(inputText)
+    ? ""
+    : buildProactiveRadarNotice({ stateDir, appRunning });
   const contextTokens = readContextTokensFromTranscript(payload.transcriptPath || "");
   const decision = decideRoute({
     inputText,
@@ -1112,7 +1205,7 @@ function handlePreInvocationEvent(payload, emit) {
     highContextTokens: cfg.highContextTokens,
   });
 
-  const finalMessage = [decision.message, updateNotice].filter(Boolean).join("\n");
+  const finalMessage = [decision.message, radarNotice, updateNotice].filter(Boolean).join("\n");
   if (!finalMessage) {
     if (statePath) {
       writeHookState(statePath, {

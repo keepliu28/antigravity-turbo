@@ -28,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from auto_heal import run_auto_heal, summarize_watchdog_telemetry
 from cache_cleaner import ensure_mount_under_limit, read_cleanup_summary
+from daemon_client import ensure_daemon_running, ping_daemon
 from platform_utils import (
     IS_WINDOWS,
     build_cli_cmd,
@@ -86,9 +87,18 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.3.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
-CODE13_RETRY_BACKOFFS = (3.5, 7.5)
+CODE13_RETRY_BACKOFFS = (1.5, 4.0)
+HELPER_BIN = SCRIPT_DIR / ("gemini-uia-helper.exe" if IS_WINDOWS else "gemini-ax-helper")
+
+
+def _ensure_resident_daemon_best_effort() -> None:
+    try:
+        if HELPER_BIN.is_file():
+            ensure_daemon_running(HELPER_BIN, wait_sec=0.8)
+    except Exception:
+        pass
 
 PROFILE_SPECS: dict[str, tuple[list[str], str]] = {
     "image": (
@@ -362,6 +372,10 @@ def _record_dispatch_error(project_dir: str, returncode: int, error_text: str, j
 
 
 def _is_retryable_code13(returncode: int, err_text: str) -> bool:
+    if "锁定状态" in err_text or "screen_locked" in (err_text or "").lower():
+        return False
+    if returncode == 11 and ("未能获取主窗口" in err_text or "main window" in (err_text or "").lower() or "自引用" in err_text):
+        return True
     if returncode != 13:
         return False
     low = (err_text or "").lower()
@@ -371,7 +385,8 @@ def _is_retryable_code13(returncode: int, err_text: str) -> bool:
 
 
 def _invoke_cli_with_self_heal(cmd: list[str], project_dir: str) -> tuple[subprocess.CompletedProcess[str], int]:
-    """Run gemini-app-run with preflight 100k-file cache guard and staggered code-13 self-healing retry."""
+    """Run gemini-app-run with resident daemon warm-up, preflight 100k-file cache guard, and code-13 self-healing retry."""
+    _ensure_resident_daemon_best_effort()
     try:
         ensure_mount_under_limit(project_dir, active_dir=project_dir, state_dir=STATE_DIR)
     except Exception:
@@ -394,9 +409,10 @@ def _invoke_cli_with_self_heal(cmd: list[str], project_dir: str) -> tuple[subpro
         err_blob = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
         if retries >= max_retries or not _is_retryable_code13(proc.returncode, err_blob):
             return proc, retries
-        # Auto-heal dead leases / backup limit popup / over-limit caches before staggered retry
+        # Auto-heal dead leases / corrupted AX window (code 11) / backup limit popup / missing pool slot (code 13) before staggered retry
         try:
-            run_auto_heal(project_dir, reason=f"retry_code13_{retries + 1}", state_dir=STATE_DIR, cli_bin=CLI_BIN)
+            heal_reason = f"retry_code11_{retries + 1}" if proc.returncode == 11 else f"retry_code13_{retries + 1}"
+            run_auto_heal(project_dir, reason=heal_reason, state_dir=STATE_DIR, cli_bin=CLI_BIN)
         except Exception:
             pass
         delay = CODE13_RETRY_BACKOFFS[retries] + random.uniform(0.2, 1.5)
@@ -916,6 +932,9 @@ def main() -> int:
     configure_utf8_stdio()
     if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
         return _execute_async_job_worker(sys.argv[2])
+
+    # Auto-start resident micro-kernel daemon inside trusted MCP host so Magpie/CLI share single TCC trust & <300ms RPC
+    _ensure_resident_daemon_best_effort()
 
     for raw in sys.stdin:
         line = raw.strip()

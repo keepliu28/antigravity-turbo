@@ -82,6 +82,7 @@ Copy-Item -Force (Join-Path $ScriptDir "VERSION") (Join-Path $TurboHome "VERSION
 Copy-Item -Force (Join-Path $ScriptDir "core\gemini-app-run") (Join-Path $TurboHome "core\gemini-app-run")
 Copy-Item -Force (Join-Path $ScriptDir "core\uia_helper.cs") (Join-Path $TurboHome "core\uia_helper.cs")
 Copy-Item -Force (Join-Path $ScriptDir "core\platform_utils.py") (Join-Path $TurboHome "core\platform_utils.py")
+Copy-Item -Force (Join-Path $ScriptDir "core\daemon_client.py") (Join-Path $TurboHome "core\daemon_client.py")
 Copy-Item -Force (Join-Path $ScriptDir "core\cache_cleaner.py") (Join-Path $TurboHome "core\cache_cleaner.py")
 Copy-Item -Force (Join-Path $ScriptDir "core\auto_heal.py") (Join-Path $TurboHome "core\auto_heal.py")
 Copy-Item -Force (Join-Path $ScriptDir "core\run_status.py") (Join-Path $TurboHome "core\run_status.py")

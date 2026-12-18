@@ -16,21 +16,24 @@ Paired with the global `ga-auto-router` `PreInvocation` plugin:
 | Tier | Workload | Execution |
 | :--- | :--- | :--- |
 | **Tier A · Foreground** | <30s Q&A, 1–3 file quick fixes, authenticated browser flows (draft-saving/login/screenshots), host privileged cmds (`install`/`git push`/`gh`), high-risk ops, or user says "do it yourself / no GA". | Antigravity directly. |
-| **Tier B · Background & Media Factory** | **Nano Banana 2048px image/infographic gen (`profile="image"`)**, **Lyria 3.5 music/BGM & TTS & 2D motion video (`profile="media"`)**, batch image/PDF/video inspection, deep web research/price compare, short diagnostic logs (`503`/crash/timeout), >5 file audits/refactors/unit tests, blind review (replaces local `research` subagent), or medium work when context >60k tokens. | `dispatch_async(dir, profile, brief_text)` → single status line → `collect` ≤12-line manifest & verify. |
+| **Tier B · Background & Media Factory** | **Nano Banana 2048px image/infographic gen (`profile="image"`)**, **Lyria 3.5 music/BGM & TTS & 16:9/9:16 motion MP4/GIF (`profile="media"`)**, **Google Live Search (`profile="search"`)**, **opt-in YouTube search/summary (`profile="youtube"`, OFF by default for prompt-injection safety)**, batch image/PDF/video inspection, deep web research/price compare, short diagnostic logs (`503`/crash/timeout), >5 file audits/refactors/unit tests, blind review (replaces local `research` subagent), or medium work when context >60k tokens. | `dispatch_async(dir, profile, brief_text)` → single status line → `collect` ≤12-line manifest & verify. |
 | **Tier C · Dual-Core Parallel** | Content/PPT/video pipelines (research digestion + drafting + self-check + media assets in GA; human voice calibration + browser draft-saving in AGY), multi-variant UI/prototype arenas, or research + interactive dashboards. | Fire 1–3 parallel `dispatch_async` jobs to GA while Antigravity stays 0-blocking on foreground decisions/UI/verification → `collect` & integrate. |
 
 ## 2. Shared Taste Brain (`.ga-brain`) & Zero-Prompt-Tax Protocol
 
 To cut Antigravity prompt & return token burn by **>95%**:
-1. Place workspace design/media/style rules in `<workspace-root>/.ga-brain/` (`PROTOCOL.md`, `TASTE-IMAGE.md`, `TASTE-MEDIA.md`, `TASTE-UI.md`, `TASTE-XPOST.md`).
-2. When calling `dispatch_async(..., profile="image|media|ui|xpost|research|audit|code")`, `mcp_server.py` v2.1 automatically walks up from `dir` to locate `.ga-brain/` and injects a 2-line zero-token pointer telling GA to `client:view_file` the matching taste card directly on **GA's own token budget**.
+1. Place workspace design/media/style rules in `<workspace-root>/.ga-brain/` (`PROTOCOL.md`, `TASTE-IMAGE.md`, `TASTE-MEDIA.md`, `TASTE-SEARCH.md`, `TASTE-YOUTUBE.md`, `TASTE-UI.md`, `TASTE-XPOST.md`).
+2. When calling `dispatch_async(..., profile="image|media|search|youtube|ui|xpost|research|audit|code")`, `mcp_server.py` v2.5 automatically walks up from `dir` to locate `.ga-brain/` and injects a 2-line zero-token pointer telling GA to `client:view_file` the matching taste card directly on **GA's own token budget**.
+3. **Shared 5-Switch Config**: Reads `~/.local/state/gemini-desktop/routing_config.json` (`%LOCALAPPDATA%\gemini-desktop\routing_config.json` on Windows) — shared with `magpie-gemini-desktop` (`image`, `music`, `video_gif`, `google_search` ON by default; `youtube` OFF by default for prompt-injection safety).
 3. **Drop-Box Manifest Rule**: Antigravity sends only a 2–3 line task brief (topic + target output file path). GA writes finished PNGs/MP3s/WAVs/MP4s/MDs directly to local disk and returns a **≤12-line receipt** in `result.md` (status, file paths + specs, 1–3 line takeaway, next handoff action) ending with `DONE`.
 
-## 3. MCP Tools (`gemini-app` v2.3)
+## 3. MCP Tools (`gemini-app` v2.5)
 
 1. **`dispatch_async(dir, brief_text, label, profile, heavy, timeout, conv_id)`** *(Preferred default — 0-blocking)*
    - Pass `profile="image"` for Nano Banana 2048px image gen / Python-rendered diagrams (uses Gemini App's separate quota, 0 AGY image quota).
-   - Pass `profile="media"` for Lyria 3.5 BGM (`music_gen`), TTS (`text_to_speech`), 2D motion MP4 (`image_gen` + `ffmpeg`), or batch image/PDF/video analysis (`client:view_file`). Note: Task mode currently has no native Veo video model.
+   - Pass `profile="media"` for Lyria 3.5 BGM (`music_gen`), TTS (`text_to_speech`), 16:9 / 9:16 motion MP4 & 2-pass palette GIF (`image_gen` + `ffmpeg`), or batch image/PDF/video analysis (`client:view_file`). Note: Task mode currently has no native Veo video model.
+   - Pass `profile="search"` for real-time Google Search (`google:search` + `google:browse`) with source citations.
+   - Pass `profile="youtube"` for YouTube search, transcripts, and video summaries (`youtube_mcp:*` + `google:load_video`, opt-in via shared `youtube` switch).
    - Pass `profile="ui" | "xpost" | "research" | "audit" | "code"` for other workloads; set `heavy=true` for architecture, deep research, root-cause debugging, or blind reviews (auto-prepends `[重]`).
 2. **`collect(job_id, wait_sec, include_full_result)`**
    - `wait_sec=0` polls immediately; `wait_sec=120` waits up to 2 minutes and returns the compact `result.md`.

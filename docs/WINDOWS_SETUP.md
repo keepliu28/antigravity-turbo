@@ -117,4 +117,5 @@ ag-turbo stats
 | **`ag-turbo` 提示不是内部或外部命令** | `install.ps1` 已自动写入用户 `PATH`，**关掉当前终端重开一个新 PowerShell** 即可生效。 |
 | **`doctor` 显示 `UIA 控件树就绪: [!!]`** | 请点击任务栏中的 Gemini 图标确保主窗口已打开且完成了 Google 账号登录（未最小化到系统托盘）。 |
 | **首次 `pool` 或派单卡在「未拿到 conv_id」** | 看一下 Gemini 窗口是否弹出了第 4 步的 **「将任务交给 Gemini」** 首次确认框，点一下 **「继续」** 后重试即可。 |
+| **弹出 `Backup can't be completed`（不支持备份）** | 工作目录放在 `D:`/`E:` 等非系统盘（或超 10 万文件）时会出现。虽然插件会自动点「继续」，仍建议在 Gemini **设置 → Files and folders** 里关闭 **「备份失败时发出提醒」**（可保留「使用按需文件备份」开启），以后彻底不打断。 |
 | **想彻底卸载还原** | 运行 `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\antigravity-turbo\uninstall.ps1"`，一键无痕清理且完整保留你原有的规则与其他 MCP。 |

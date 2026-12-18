@@ -2091,6 +2091,26 @@ def _cached_mount_file_count(mount_dir: str) -> int | None:
     return None
 
 
+def _is_non_main_volume(mount_dir: str) -> bool:
+    """判断挂载目录是否位于非系统主卷（如 macOS 副 APFS 卷/外置盘 /Volumes/* 或 Windows 非 C: 盘）。
+    此类路径无论文件数多少，Gemini 桌面端都会弹出 "doesn't support backups" 确认卡片。"""
+    if not mount_dir:
+        return False
+    try:
+        if IS_WINDOWS:
+            sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\/").lower()
+            drive = os.path.splitdrive(os.path.abspath(mount_dir))[0].rstrip("\\/").lower()
+            return bool(drive and sys_drive and drive != sys_drive)
+        p = os.path.abspath(mount_dir)
+        if p.startswith("/Volumes/"):
+            return True
+        home_dev = os.stat(os.path.expanduser("~")).st_dev
+        mount_dev = os.stat(p).st_dev
+        return mount_dev != home_dev
+    except OSError:
+        return False
+
+
 def get_backup_check_interval_sec(mount_dir: str = "") -> float:
     raw = os.environ.get("GEMINI_APP_RUN_BACKUP_CHECK_SEC")
     if raw:
@@ -2098,6 +2118,8 @@ def get_backup_check_interval_sec(mount_dir: str = "") -> float:
             return max(MIN_BACKUP_CHECK_INTERVAL_SEC, float(raw))
         except ValueError:
             pass
+    if _is_non_main_volume(mount_dir):
+        return BACKUP_CHECK_INTERVAL_SEC
     file_count = _cached_mount_file_count(mount_dir)
     if file_count is not None and file_count < BACKUP_CHECK_HIGH_FILE_COUNT:
         return BACKUP_CHECK_LOW_RISK_INTERVAL_SEC
@@ -3645,7 +3667,8 @@ def cmd_run(args) -> int:
                     state["backup_skipped"] = True
                     state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
                     save_state(state_file, state)
-                    eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
+                    tip = "（建议在 Gemini 设置 → Files and folders 中关闭「备份失败时发出提醒」，可保留「使用按需文件备份」开启）" if _is_non_main_volume(actual_mount) else ""
+                    eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份提示，已后台点击「继续」跳过备份。{tip}")
 
             if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
                 last_continue_check_ts = now

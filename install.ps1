@@ -329,6 +329,8 @@ if (-not $IsSandbox) {
 
 Write-Host ""
 Write-Host "Antigravity Turbo Windows installation complete!" -ForegroundColor Green
+Write-Host "Tip: If your workspace is on a non-system drive (e.g. D:\ or E:\), Gemini Desktop may show 'Backup can''t be completed'." -ForegroundColor Yellow
+Write-Host "     Open Gemini Settings -> Files and folders and turn off alerts for failed backups (safe to keep on-demand backup ON)." -ForegroundColor Yellow
 if (-not $IsSandbox) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $TurboHome "doctor.ps1")
   Write-Host ""

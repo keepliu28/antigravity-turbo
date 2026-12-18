@@ -222,6 +222,8 @@ esac
 
 echo ""
 echo "🎉 Antigravity Turbo 自动化部分安装完成！"
+echo "💡 小贴士：若工作目录放在副卷/外置盘（如 /Volumes/...）或文件较多，Gemini 桌面端会弹「Backup can't be completed」。"
+echo "   建议在 Gemini 桌面端「设置 → Files and folders」里关闭「备份失败时发出提醒」（可保留「使用按需文件备份」开启），以免任务被打断。"
 if [ "$TARGET_HOME" = "$HOME" ]; then
   echo ""
   bash "$TURBO_HOME/doctor.sh" || true

@@ -18,8 +18,16 @@
 
 ---
 
-## 2. 当前版本更新重点（v2.5.0）
+## 2. 当前版本更新重点（v2.5.0 · 含一任务一白纸 & 极速派发架构）
 
+- **最新架构升级：一任务一白纸 + 空闲自动补满 3 张白纸 + 退役超 5 自动删最老**（macOS 端已全量实测落地，Windows 需补齐 `core/uia_helper.cs` 对等能力）：
+  - **严格一任务一白纸（`MAX_TURNS_PER_CONV = 1`）**：每个独立任务只拿 `turns == 0` 的空白槽位，跑完立刻转 `status: "retired"`（记录 `retired_at` 与 `owned_by_pool: true`），严禁把多个无关项目堆进同一长对话导致二次方上下文雪球与 UI 卡死；仅显式 `followup` 允许续问（硬封顶 `MAX_FOLLOWUP_TURNS = 4`）。
+  - **空闲静默自动补池（`TARGET_FRESH_SLOTS_PER_MOUNT = 3`）**：`mcp_server.py` 后台守护线程每 20s 巡检，检测用户键鼠静止 `≥ 15s`（`user-idle-sec`）且屏幕未锁时，无感调用 `gemini-app-run maintain-pool` 补满 3 张 0 轮白纸；白纸用完时 `dispatch` 自动开启 `--allow-folder-menu --force-new` 当场新建白纸，**无需用户手工维护池子**。
+  - **退役超 5 自动删最老（`MAX_RETIRED_HISTORY = 5`）**：退役会话超过 5 个时，按 `retired_at` 从最老的开始通过 `delete-conv` 从侧边栏永久删除，只保留最近 5 个退役会话以便回头查历史；严格限定仅清理 `owned_by_pool == true` 的池子会话，绝不误删用户私聊或 `busy` 会话。
+  - **派发耗时优化（macOS 从 11s–66s 降至 1.7s–2.1s）**：
+    - 消除深层 UI 树 `O(N×D)` 嵌套遍历（输入区控件跳过聊天历史 `AXRow` 表、备份弹窗只扫最新 2 条消息）；
+    - 常驻守护进程解耦 RPC 并发队列与 UI 串行队列，避免 `ping`/`list-sidebar`/`user-idle-sec` 被队头阻塞；
+    - 自动剔除丢失文件夹挂载的幽灵槽位（`stale_conv_ids`）；挂载目录 `< 70,000` 文件时备份弹窗轮询退避到 30s。
 - **5 项共享工具路由开关**（`plugin/ga-auto-router/hook.mjs` + `core/mcp_server.py`）：
   - 与姐妹项目 `magpie-gemini-desktop` 共享同一份配置文件：Windows 为 `%LOCALAPPDATA%\gemini-desktop\routing_config.json`（macOS 为 `~/.local/state/gemini-desktop/routing_config.json`）。
   - 5 个开关：`image`（Nano Banana 2K，默认开）、`music`（Lyria 3.5 / TTS，默认开）、`video_gif`（16:9 & 9:16 动效 MP4 / 2-pass GIF，默认开；桌面 Task 模式无原生 Veo，已如实标注）、`google_search`（Google 实时搜索，默认开）、`youtube`（YouTube 搜索与视频总结，**默认关闭**防提示词注入）。
@@ -34,18 +42,21 @@
 
 ---
 
-## 3. Windows 实测清单（按顺序执行，遇兼容 Bug 直接修并补单测）
+## 3. Windows 适配与实测清单（按顺序执行，遇兼容 Bug 直接修并补单测）
 
-1. **老版本升级 / 全新安装实测**：
-   - 执行 `ag-turbo update` 或重新运行 `install.ps1`，确认 `VERSION` 更新为 `2.5.0`，且 `templates/ga-brain/TASTE-SEARCH.md`、`TASTE-YOUTUBE.md` 已同步到安装目录与 `.ga-brain/`。
-2. **全量单元测试与隐私扫描**：
-   - 运行 `powershell -ExecutionPolicy Bypass -File tests/run_all.ps1`，确认双语分诊、共享 5 开关路径、UIA 编译、沙盒安装/卸载、隐私红线全部通过。
-3. **真机冒烟与闭环验证**：
-   - 运行 `ag-turbo smoke --fix` 与 `ag-turbo smoke --live`，验证 Windows `Gemini.exe` 唤起、4 槽并发池状态、真实落盘回执。
-4. **双项目联动验证**：
-   - 在 Windows 上验证同时装有 `antigravity-turbo` 与 `magpie-gemini-desktop` 时：
-     - 两者读写同一份 `%LOCALAPPDATA%\gemini-desktop\routing_config.json` 开关实时同步；
-     - `magpie-gemini-desktop wire` 自动跳过 Antigravity，不产生双路由冲突。
+1. **拉取最新 `origin/main` 并合并已有 Windows 改动**：
+   - 先 `git pull --rebase`（如有冲突保留 Windows 侧有效兼容修复，并确保不丢失 macOS 侧 `fac1bf9` / `b88559d` 的一任务一白纸、退役超 5 GC 与 `ax_helper.swift` 性能优化）。
+2. **在 `core/uia_helper.cs` 中补齐 Windows 对等能力（同步到 `magpie-gemini-desktop/core/uia_helper.cs`）**：
+   - **`user-idle-sec` 子命令（并在 `ping` 返回中附带 `user_idle_sec`）**：通过 Win32 `GetLastInputInfo`（`user32.dll`）计算用户键鼠静止秒数，返回 `{"ok": true, "idle_sec": <float>}`，供空闲 15s 自动补白纸与删旧会话判断。
+   - **`dispatch --force-new` 支持**：收到 `--force-new` 时跳过侧边栏复用扫描，直接点新建对话并挂载目标目录，保证池空兜底必得 0 轮白纸。
+   - **`delete-conv --conv-id <id>` 安全删侧边栏会话**：先检查非 `busy`，定位侧边栏对应会话条目触发删除菜单/按钮（中英文 `"删除"` / `"Delete"`）并确认弹窗，验证条目从侧边栏消失后返回 `{"ok": true, "deleted": true, "conv_id": ...}`。
+   - **UIA 树扫描性能 + Named Pipe 守护进程防阻塞**：检查 `uia_helper.cs` 中找输入框/发送按钮/停止按钮/备份弹窗的遍历深度与范围，避免扫描长历史消息区造成 `O(N×D)` 卡顿；让 `ping` / `user-idle-sec` / `check` 等只读探针不被重型 UI 动作队头阻塞；`dispatch` 返回 `stale_conv_ids` 以便自动清理失效幽灵槽位。
+3. **老版本升级 / 全新安装 & 全量测试与隐私扫描**：
+   - 运行 `powershell -ExecutionPolicy Bypass -File tests/run_all.ps1`，确认新增 Windows 单测、双语分诊、共享 5 开关路径、UIA 编译、沙盒安装/卸载、隐私红线全部通过。
+4. **真机冒烟与闭环验证**：
+   - 运行 `ag-turbo smoke --fix` 与 `ag-turbo smoke --live`，验证 Windows `Gemini.exe` 唤起、一任务一白纸（跑完自动 `retired`）、空池 `--force-new`、空闲自动补满 3 张白纸、以及退役超 5 自动删最老一条的完整闭环。
+5. **双项目联动验证**：
+   - 将改好的 `core/uia_helper.cs` 同步到 `magpie-gemini-desktop/core/uia_helper.cs`，并在 Windows 上验证两仓共享 `%LOCALAPPDATA%\gemini-desktop\routing_config.json` 与 `conv_pool.json` 行为一致。
 
 ---
 

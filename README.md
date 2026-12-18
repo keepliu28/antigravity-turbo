@@ -183,6 +183,9 @@ ag-turbo doctor --open-settings
 2. 进入 **设置 → 任务 → 关联的文件夹（Settings → Tasks → Connected Folders）**
 3. 点击添加你的**顶层工作总目录**（例如 `~/work`、`~/Projects` 或外置工作盘根路径）
    > **强烈建议连顶层总目录**：下面所有子项目仓库都会自动命中，不用每个项目单独添加！
+4. 顺手核对 **设置 → Files and folders** 里的 3 个开关（macOS 安装脚本 `install.sh` **已自动为你配好第 1、3 项和任务防休眠**；Windows / 手动核对按图对齐即可）：
+
+![Gemini Files and folders 推荐开关设置](docs/images/07-gemini-files-and-folders-backup.png)
 
 ### 第 4 步：预热 4 槽并发池并重启 Antigravity
 ```bash

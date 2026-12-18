@@ -47,6 +47,7 @@ cp "$SCRIPT_DIR/core/platform_utils.py" "$TURBO_HOME/core/platform_utils.py"
 cp "$SCRIPT_DIR/core/daemon_client.py" "$TURBO_HOME/core/daemon_client.py"
 cp "$SCRIPT_DIR/core/cache_cleaner.py" "$TURBO_HOME/core/cache_cleaner.py"
 cp "$SCRIPT_DIR/core/auto_heal.py" "$TURBO_HOME/core/auto_heal.py"
+cp "$SCRIPT_DIR/core/configure_gemini_prefs.py" "$TURBO_HOME/core/configure_gemini_prefs.py"
 cp "$SCRIPT_DIR/core/run_status.py" "$TURBO_HOME/core/run_status.py"
 cp "$SCRIPT_DIR/core/mcp_server.py" "$TURBO_HOME/core/mcp_server.py"
 cp "$SCRIPT_DIR/ag-turbo" "$TURBO_HOME/ag-turbo"
@@ -64,6 +65,7 @@ cp "$SCRIPT_DIR/skills/gemini-app/SKILL.md" "$SKILL_DIR/SKILL.md"
 
 chmod +x "$TURBO_HOME/core/gemini-app-run" "$TURBO_HOME/core/mcp_server.py" \
          "$TURBO_HOME/core/cache_cleaner.py" "$TURBO_HOME/core/auto_heal.py" \
+         "$TURBO_HOME/core/configure_gemini_prefs.py" \
          "$TURBO_HOME/ag-turbo" "$TURBO_HOME/doctor.sh" "$TURBO_HOME/uninstall.sh" \
          "$TURBO_HOME/tools/conv-cli/conv-cli.mjs" "$TURBO_HOME/tools/smoke_test.py" \
          "$TURBO_HOME/tools/update-check.mjs"
@@ -222,6 +224,9 @@ esac
 
 echo ""
 echo "🎉 Antigravity Turbo 自动化部分安装完成！"
+if [ "$TARGET_HOME" = "$HOME" ] && [ "$(uname -s)" = "Darwin" ]; then
+  python3 "$TURBO_HOME/core/configure_gemini_prefs.py" || true
+fi
 echo "💡 小贴士：若工作目录放在副卷/外置盘（如 /Volumes/...）或文件较多，Gemini 桌面端会弹「Backup can't be completed」。"
 echo "   建议在 Gemini 桌面端「设置 → Files and folders」里关闭「备份失败时发出提醒」（可保留「使用按需文件备份」开启），以免任务被打断。"
 if [ "$TARGET_HOME" = "$HOME" ]; then

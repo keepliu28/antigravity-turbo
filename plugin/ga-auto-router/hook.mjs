@@ -465,12 +465,13 @@ function pidAlive(pid) {
 export function readPoolSnapshot(poolFile = path.join(resolveStateDir(), "conv_pool.json")) {
   try {
     if (!fs.existsSync(poolFile)) {
-      return { exists: false, total: 0, idle: 0, busy: 0, deadBusy: 0, mounts: [] };
+      return { exists: false, total: 0, idle: 0, busy: 0, retired: 0, deadBusy: 0, mounts: [] };
     }
     const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
     const convs = (raw && raw.conversations) || {};
     let idle = 0;
     let busy = 0;
+    let retired = 0;
     let deadBusy = 0;
     const mounts = new Set();
     for (const entry of Object.values(convs)) {
@@ -481,22 +482,30 @@ export function readPoolSnapshot(poolFile = path.join(resolveStateDir(), "conv_p
           busy += 1;
         } else {
           deadBusy += 1;
-          idle += 1;
+          if (Number(entry.turns || 0) >= 1) retired += 1;
+          else idle += 1;
         }
+      } else if (entry.status === "retired") {
+        retired += 1;
       } else {
         idle += 1;
       }
     }
+    // Under 1-Task-1-Blank-Sheet, if a mount is known and fresh sheets are temporarily refilling in background,
+    // dispatch can auto-create a fresh 0-turn sheet rather than falsely blocking as pool_full.
+    const effectiveIdle = idle > 0 ? idle : (mounts.size > 0 && retired > 0 && busy < 3 ? 1 : 0);
     return {
       exists: true,
-      total: idle + busy,
-      idle,
+      total: effectiveIdle + busy,
+      idle: effectiveIdle,
+      fresh: idle,
       busy,
+      retired,
       deadBusy,
       mounts: [...mounts].sort(),
     };
   } catch {
-    return { exists: false, total: 0, idle: 0, busy: 0, deadBusy: 0, mounts: [] };
+    return { exists: false, total: 0, idle: 0, busy: 0, retired: 0, deadBusy: 0, mounts: [] };
   }
 }
 

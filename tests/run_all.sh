@@ -153,7 +153,7 @@ print("{result_file}")
     proc.terminate()
     print(f"ALL CACHE_CLEANER + MCP V2.3 RETRY/WATCHDOG TESTS PASSED! dispatch_async={ms:.1f}ms")
 
-# 3c. Verify turn-cap rotation, fresh-first pool pruning & low-risk backup poll backoff
+# 3c. Verify 1-Task-1-Blank-Sheet retirement, Retired-5 oldest-first GC & smart backup poll backoff
 import importlib.machinery, importlib.util
 loader = importlib.machinery.SourceFileLoader("ga_run_mod", str(repo_dir / "core" / "gemini-app-run"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -169,24 +169,44 @@ with tempfile.TemporaryDirectory() as rtd:
     ga_run.TASKS_DIR.mkdir(parents=True, exist_ok=True)
     try:
         mnt = str(rtd_p / "ws")
+        # Only 0-turn fresh blank sheets are eligible for independent tasks; >=1 turn or retired are strictly excluded
         pool = {
             "conversations": {
-                "c_aged": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 18, "last_used_ts": 900.0, "last_done": True, "last_outcome": "done"},
-                "c_fresh": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done", "reserved_until": time.time() + 3600},
-                "c_mid": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 3, "last_used_ts": 500.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_aged": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 24, "last_used_ts": 900.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_retired": {"mount_dir": mnt, "status": "retired", "busy_pid": 0, "turns": 1, "retired_at": 800.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_fresh": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
             }
         }
         pref, excl = ga_run.pool_candidates_for_mount(pool, mnt)
-        assert pref == ["c_mid", "c_fresh", "c_aged"], f"Fresh slots must outrank aged slot: {pref}"
+        assert pref == ["sidebar.conversation.c_fresh"], f"Only 0-turn fresh blank sheet allowed: {pref}"
+        assert "sidebar.conversation.c_aged" in excl and "sidebar.conversation.c_retired" in excl, excl
 
+        # prune_idle_pool_entries must preserve retired entries for sidebar GC and only trim excess fresh slots
         pool_prune = {
             "conversations": {
-                "c_aged": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 18, "last_used_ts": 900.0, "last_done": True, "last_outcome": "done"},
-                "c_fresh": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_ret1": {"mount_dir": mnt, "status": "retired", "busy_pid": 0, "turns": 1, "retired_at": 100.0, "owned_by_pool": True},
+                "sidebar.conversation.c_fresh1": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 0, "last_used_ts": 500.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_fresh2": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 0, "last_used_ts": 400.0, "last_done": True, "last_outcome": "done"},
             }
         }
         pruned_n = ga_run.prune_idle_pool_entries(pool_prune, max_idle_per_mount=1)
-        assert pruned_n == 1 and "c_fresh" in pool_prune["conversations"] and "c_aged" not in pool_prune["conversations"], pool_prune
+        assert pruned_n == 1 and "sidebar.conversation.c_ret1" in pool_prune["conversations"], pool_prune
+
+        # select_retired_to_delete: <=5 retired -> delete nothing; 7 retired -> delete 2 oldest (ignoring busy & owned_by_pool=False)
+        pool_gc5 = {"conversations": {
+            f"sidebar.conversation.r{i}": {"mount_dir": mnt, "status": "retired", "turns": 1, "retired_at": 1000.0 + i, "owned_by_pool": True}
+            for i in range(1, 6)
+        }}
+        assert ga_run.select_retired_to_delete(pool_gc5, max_keep=5) == []
+
+        pool_gc7 = {"conversations": {
+            f"sidebar.conversation.r{i}": {"mount_dir": mnt, "status": "retired", "turns": 1, "retired_at": 1000.0 + i, "owned_by_pool": True}
+            for i in range(1, 8)
+        }}
+        pool_gc7["conversations"]["sidebar.conversation.user_chat"] = {"mount_dir": mnt, "status": "retired", "turns": 3, "retired_at": 1.0, "owned_by_pool": False}
+        pool_gc7["conversations"]["sidebar.conversation.busy_now"] = {"mount_dir": mnt, "status": "busy", "busy_pid": os.getpid(), "turns": 1, "retired_at": 2.0, "owned_by_pool": True}
+        victims = [cid for cid, _ in ga_run.select_retired_to_delete(pool_gc7, max_keep=5)]
+        assert victims == ["sidebar.conversation.r1", "sidebar.conversation.r2"], f"Expected 2 oldest retired slots, got {victims}"
 
         (rtd_p / "mount_file_counts.json").write_text(json.dumps({
             mnt: {"mount_dir": mnt, "total_files": 18000},
@@ -194,7 +214,7 @@ with tempfile.TemporaryDirectory() as rtd:
         }), encoding="utf-8")
         assert ga_run.get_backup_check_interval_sec(mnt) == ga_run.BACKUP_CHECK_LOW_RISK_INTERVAL_SEC
         assert ga_run.get_backup_check_interval_sec(mnt + "_big") == ga_run.BACKUP_CHECK_INTERVAL_SEC
-        print("TURN-CAP ROTATION & SMART BACKUP POLL TESTS PASSED!")
+        print("1-TASK-1-SHEET, RETIRED-5 GC & SMART BACKUP POLL TESTS PASSED!")
     finally:
         ga_run.STATE_DIR = orig_state_dir
         ga_run.TASKS_DIR = orig_tasks_dir

@@ -172,13 +172,21 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 任务书约定每个挂载目录最多保留 3 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏），防止池膨胀拖慢派发
+# 依据: 1-Task-1-Window 原则：每条独立任务使用 1 张全新 0 轮白纸会话，跑完即退休不叠加历史上下文
 MAX_IDLE_CONVS_PER_MOUNT = 3
-# 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
+# 依据: 允许单元测试通过环境变量调整单挂载目录空闲白纸池上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
-# 依据: 实测单会话累积到 15+ 轮后 SwiftUI AX 树膨胀导致派发耗时飙升；软上限 8 轮后自动让位给低轮数轻槽位
-MAX_TURNS_PER_CONV = 8
+# 依据: 独立新任务严格 1 轮即退休（彻底消除跨项目上下文污染、算力二次方浪费与 DOM 膨胀）
+MAX_TURNS_PER_CONV = 1
 MIN_TURNS_PER_CONV = 1
+# 依据: 显式 followup 追问同一任务允许最多 4 轮，超过则提示开新任务
+MAX_FOLLOWUP_TURNS = 4
+# 依据: 后台空闲时自动维护的干净 0 轮白纸槽目标数
+TARGET_FRESH_SLOTS_PER_MOUNT = 3
+# 依据: 退役会话最多保留最近 5 条供历史留底与短期追问，超过 5 条自动删掉最老的一条
+MAX_RETIRED_HISTORY = 5
+# 依据: 仅在用户键鼠空闲 >=15s 时后台静默补货/删老退役会话，绝不打断正在操作的桌面
+IDLE_REFILL_MIN_USER_IDLE_SEC = 15.0
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
 HELPER_METRICS_MAX_LINES = 200
 # 依据: 超过 200 条时截断保留最新 100 条，避免每次写入都重写文件
@@ -431,6 +439,46 @@ def get_max_turns_per_conv() -> int:
         except ValueError:
             pass
     return MAX_TURNS_PER_CONV
+
+
+def get_max_followup_turns() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_MAX_FOLLOWUP_TURNS", "").strip()
+    if raw:
+        try:
+            return max(2, int(raw))
+        except ValueError:
+            pass
+    return MAX_FOLLOWUP_TURNS
+
+
+def get_target_fresh_slots_per_mount() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_TARGET_FRESH_SLOTS", "").strip()
+    if raw:
+        try:
+            return max(1, min(6, int(raw)))
+        except ValueError:
+            pass
+    return TARGET_FRESH_SLOTS_PER_MOUNT
+
+
+def get_max_retired_history() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_MAX_RETIRED_HISTORY", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return MAX_RETIRED_HISTORY
+
+
+def get_idle_refill_min_user_idle_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_IDLE_REFILL_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return IDLE_REFILL_MIN_USER_IDLE_SEC
 
 
 _TICKET_SEQ = itertools.count(1)
@@ -1661,19 +1709,29 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
 
 
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
-    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）；活跃 busy 与保留期内对话不动。"""
+    """每个挂载目录最多保留 K 个空闲白纸槽（status=='idle' 且 turns < max_turns）；
+    活跃 busy、保留期内与 retired 退役会话（交由 Retired-5 GC 按最老优先从侧栏真正删除）均不在此处静默丢弃。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
     convs = pool.get("conversations")
     if not isinstance(convs, dict) or len(convs) <= limit:
         return 0
     now = time.time()
     max_turns = get_max_turns_per_conv()
-    by_mount: dict[str, list[tuple[int, int, int, float, str]]] = {}
+    by_mount: dict[str, list[tuple[int, int, float, str]]] = {}
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict):
             continue
+        status = str(entry.get("status") or "idle")
+        if status == "retired":
+            continue
         bpid = int(entry.get("busy_pid") or 0)
-        if entry.get("status") == "busy" and pid_alive(bpid):
+        if status == "busy" and pid_alive(bpid):
+            continue
+        turns_val = int(entry.get("turns") or 0)
+        if turns_val >= max_turns:
+            # Auto-migrate legacy over-turn idle entry into retired so Retired-5 GC manages its lifecycle cleanly
+            entry["status"] = "retired"
+            entry.setdefault("retired_at", float(entry.get("last_used_ts") or now))
             continue
         try:
             if float(entry.get("reserved_until") or 0.0) > now:
@@ -1685,10 +1743,8 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         healthy = (last_done is not False) and (last_outcome in ("", "done"))
-        turns_val = int(entry.get("turns") or 0)
         by_mount.setdefault(mount_key, []).append((
             0 if healthy else 1,
-            0 if turns_val < max_turns else 1,
             turns_val,
             -float(entry.get("last_used_ts") or 0.0),
             cid,
@@ -1698,11 +1754,41 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         if len(entries) <= limit:
             continue
         entries.sort()
-        for _health_rank, _aged_rank, _turns, _neg_ts, cid in entries[limit:]:
+        for _health_rank, _turns, _neg_ts, cid in entries[limit:]:
             if cid in convs:
                 del convs[cid]
                 pruned += 1
     return pruned
+
+
+def select_retired_to_delete(pool: dict, max_keep: int | None = None) -> list[tuple[str, dict]]:
+    """Return oldest pool-owned retired conversations exceeding max_keep (default 5) for sidebar deletion."""
+    keep = get_max_retired_history() if max_keep is None else max(0, int(max_keep))
+    max_turns = get_max_turns_per_conv()
+    convs = pool.get("conversations")
+    if not isinstance(convs, dict):
+        return []
+    retired: list[tuple[float, str, dict]] = []
+    for cid, entry in convs.items():
+        if not isinstance(entry, dict):
+            continue
+        if not str(cid).startswith("sidebar.conversation."):
+            continue
+        if entry.get("owned_by_pool") is False:
+            continue
+        status = str(entry.get("status") or "idle")
+        bpid = int(entry.get("busy_pid") or 0)
+        if status == "busy" and pid_alive(bpid):
+            continue
+        turns_val = int(entry.get("turns") or 0)
+        if status == "retired" or turns_val >= max_turns:
+            ts = float(entry.get("retired_at") or entry.get("last_used_ts") or 0.0)
+            retired.append((ts, cid, entry))
+    if len(retired) <= keep:
+        return []
+    retired.sort(key=lambda x: (x[0], x[1]))
+    excess = len(retired) - keep
+    return [(cid, entry) for _ts, cid, entry in retired[:excess]]
 
 
 def save_pool(pool: dict):
@@ -1714,8 +1800,10 @@ def save_pool(pool: dict):
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
-    """回收已退出进程占用的会话槽位，防止异常退出导致死锁；若任务记录未写 DONE，则由 _latest_task_unfinished_conv_ids 排除复用。"""
+    """回收已退出进程占用的会话槽位，防止异常退出导致死锁；若已跑满独立任务轮数上限则直接标 retired。"""
     changed = False
+    max_turns = get_max_turns_per_conv()
+    now = time.time()
     convs = pool.setdefault("conversations", {})
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
@@ -1723,7 +1811,12 @@ def reap_dead_pool_leases(pool: dict) -> bool:
         if entry.get("status") == "busy":
             bpid = int(entry.get("busy_pid") or 0)
             if not pid_alive(bpid):
-                entry["status"] = "idle"
+                turns_val = int(entry.get("turns") or 0)
+                if turns_val >= max_turns:
+                    entry["status"] = "retired"
+                    entry.setdefault("retired_at", now)
+                else:
+                    entry["status"] = "idle"
                 entry["busy_pid"] = 0
                 entry["task_id"] = ""
                 changed = True
@@ -1754,9 +1847,9 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
 
 
 def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str = "") -> tuple[list[str], list[str]]:
-    """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、匹配当前账号别名、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
-    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir/账号的会话。
+    """返回 (preferred_fresh_conv_ids, excluded_conv_ids)。
+    - preferred: 仅返回属于 mount_dir、匹配当前账号别名、干净未退役（turns < max_turns，默认 0 轮白纸）的空闲会话。
+    - excluded: 正被活跃进程占用、已退役（status=='retired' 或 turns >= max_turns）、未完成或属于其他 mount_dir 的会话——绝不复用脏会话。
     """
     mount_canon = norm_path_key(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
@@ -1764,7 +1857,6 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
     now = time.time()
     preferred_unreserved = []
     preferred_reserved = []
-    aged_fallback = []
     excluded = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
@@ -1774,9 +1866,13 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
         if active_user_alias and entry_alias and entry_alias != active_user_alias:
             continue
         emount = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        status = entry.get("status", "idle")
+        status = str(entry.get("status") or "idle")
         bpid = int(entry.get("busy_pid") or 0)
         if status == "busy" and pid_alive(bpid):
+            excluded.append(cid)
+            continue
+        turns_val = int(entry.get("turns") or 0)
+        if status == "retired" or turns_val >= max_turns:
             excluded.append(cid)
             continue
         try:
@@ -1789,13 +1885,8 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
             excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
-            turns_val = int(entry.get("turns") or 0)
             tup = (turns_val, float(entry.get("last_used_ts") or 0.0), cid)
-            if turns_val >= max_turns:
-                # Over turn soft-cap: keep only as last-resort fallback behind all fresh slots
-                aged_fallback.append((1 if reserved_until > now else 0, turns_val, float(entry.get("last_used_ts") or 0.0), cid))
-            elif reserved_until > now:
-                # Soft reservation: keep idle slots available as fallback so single-slot pools never self-starve
+            if reserved_until > now:
                 preferred_reserved.append(tup)
             else:
                 preferred_unreserved.append(tup)
@@ -1803,12 +1894,7 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
             excluded.append(cid)
     preferred_unreserved.sort(key=lambda x: (x[0], x[1], x[2]))
     preferred_reserved.sort(key=lambda x: (x[0], x[1], x[2]))
-    aged_fallback.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    preferred_ids = (
-        [x[2] for x in preferred_unreserved]
-        + [x[2] for x in preferred_reserved]
-        + [x[3] for x in aged_fallback]
-    )
+    preferred_ids = [x[2] for x in preferred_unreserved] + [x[2] for x in preferred_reserved]
     return preferred_ids, sorted(set(excluded))
 
 
@@ -1875,7 +1961,13 @@ def release_pool_lease(
             entry = pool.get("conversations", {}).get(conv_id)
             if isinstance(entry, dict) and int(entry.get("busy_pid") or 0) == owner_pid:
                 now = time.time()
-                entry["status"] = "idle"
+                turns_val = int(entry.get("turns") or 0)
+                if turns_val >= get_max_turns_per_conv():
+                    entry["status"] = "retired"
+                    entry["retired_at"] = now
+                else:
+                    entry["status"] = "idle"
+                entry["owned_by_pool"] = True
                 entry["busy_pid"] = 0
                 entry["task_id"] = ""
                 entry["last_used_ts"] = now
@@ -2454,6 +2546,7 @@ def cmd_prepare_pool(args) -> int:
                         "mount_dir": os.path.realpath(mount_dir),
                         "user_alias": str(data.get("active_user_alias") or ""),
                         "status": "idle",
+                        "owned_by_pool": True,
                         "busy_pid": 0,
                         "task_id": "",
                         "turns": 0,
@@ -2466,6 +2559,184 @@ def cmd_prepare_pool(args) -> int:
                 eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
                 return code if code != 0 else 13
     return 0 if created == count else 13
+
+
+def _query_user_idle_sec() -> tuple[float | None, bool]:
+    """Query macOS keyboard/mouse idle seconds and screen lock state via resident daemon (<2ms)."""
+    if IS_WINDOWS:
+        return 999.0, False
+    handled, code, out = call_daemon("user-idle-sec", [], timeout_sec=2.0)
+    if handled and code == 0 and out:
+        try:
+            obj = json.loads(out)
+            return float(obj.get("user_idle_sec", 0.0)), bool(obj.get("screen_locked", False))
+        except Exception:
+            pass
+    c_code, c_data = run_helper_json(["user-idle-sec"], timeout_sec=3.0)
+    if c_code == 0 and isinstance(c_data, dict):
+        return float(c_data.get("user_idle_sec", 0.0)), bool(c_data.get("screen_locked", False))
+    return None, False
+
+
+def _discover_active_mounts(pool: dict, preferred_dir: str = "") -> list[str]:
+    mounts: list[str] = []
+    if preferred_dir:
+        c_code, c_data = run_helper_json(["resolve-mount", "--dir", str(Path(preferred_dir).expanduser().resolve())], timeout_sec=5.0)
+        if c_code == 0 and c_data.get("ok") and c_data.get("mount_dir"):
+            mounts.append(os.path.realpath(str(c_data["mount_dir"])))
+    for entry in (pool.get("conversations") or {}).values():
+        if isinstance(entry, dict) and entry.get("mount_dir"):
+            m = os.path.realpath(str(entry["mount_dir"]))
+            if os.path.isdir(m) and m not in mounts:
+                mounts.append(m)
+    bridge_roots = STATE_DIR / "bridge_roots.json"
+    if bridge_roots.is_file():
+        try:
+            br = json.loads(bridge_roots.read_text(encoding="utf-8"))
+            for r in (br.get("roots") or []):
+                if r and os.path.isdir(str(r)):
+                    m = os.path.realpath(str(r))
+                    if m not in mounts:
+                        mounts.append(m)
+        except Exception:
+            pass
+    if not mounts:
+        c_code, c_data = run_helper_json(["check"], timeout_sec=5.0)
+        if c_code == 0 and isinstance(c_data, dict):
+            for r in (c_data.get("connected_folders") or []):
+                if r and str(r) != "*" and os.path.isdir(str(r)):
+                    m = os.path.realpath(str(r))
+                    if m not in mounts:
+                        mounts.append(m)
+    return mounts
+
+
+def cmd_maintain_pool(args) -> int:
+    """Zero-touch pool maintainer:
+    1) Skip cleanly if user keyboard/mouse is active (<15s idle) or screen locked (unless --force).
+    2) Retired-5 GC: if retired pool conversations > MAX_RETIRED_HISTORY (5), delete the oldest from Gemini.app sidebar.
+    3) Fresh-3 Refill: top up fresh 0-turn blank sheets up to TARGET_FRESH_SLOTS_PER_MOUNT (3).
+    """
+    ensure_state_dirs()
+    force = bool(getattr(args, "force", False))
+    min_idle = get_idle_refill_min_user_idle_sec()
+    max_delete = max(0, int(getattr(args, "max_delete", 2) or 2))
+    max_refill = max(0, int(getattr(args, "max_refill", 1) or 1))
+    target_fresh = get_target_fresh_slots_per_mount()
+    max_retired = get_max_retired_history()
+    max_turns = get_max_turns_per_conv()
+
+    idle_sec, screen_locked = _query_user_idle_sec()
+    if screen_locked:
+        res = {"ok": True, "skipped": "screen_locked", "user_idle_sec": idle_sec, "deleted": [], "created": []}
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if not force and idle_sec is not None and idle_sec < min_idle:
+        res = {"ok": True, "skipped": "user_active", "user_idle_sec": idle_sec, "min_idle_sec": min_idle, "deleted": [], "created": []}
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    deleted_ids: list[str] = []
+    created_ids: list[str] = []
+    errors: list[str] = []
+
+    # Step 1: Retired-5 GC (delete oldest retired pool conversations when count > 5)
+    pool = load_pool()
+    if reap_dead_pool_leases(pool):
+        save_pool(pool)
+    to_delete = select_retired_to_delete(pool, max_keep=max_retired)[:max_delete]
+    for cid, _entry in to_delete:
+        if not force:
+            cur_idle, cur_locked = _query_user_idle_sec()
+            if cur_locked or (cur_idle is not None and cur_idle < min_idle):
+                break
+        with fair_lock("maintain-delete", LOCK_PRIORITY_LOW, wait_sec=0.0) as locked:
+            if not locked:
+                break
+            d_code, d_resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=15.0)
+            if d_code == 0 and d_resp.get("ok") and d_resp.get("deleted"):
+                p_now = load_pool()
+                if cid in (p_now.get("conversations") or {}):
+                    del p_now["conversations"][cid]
+                    save_pool(p_now)
+                deleted_ids.append(cid)
+            else:
+                errors.append(f"delete {cid}: {d_resp.get('error', d_code)}")
+
+    # Step 2: Fresh-3 Idle Refill (keep 3 clean 0-turn blank sheets pre-warmed per active mount)
+    pool = load_pool()
+    mounts = _discover_active_mounts(pool, preferred_dir=getattr(args, "dir", "") or "")
+    for mnt in mounts:
+        if len(created_ids) >= max_refill:
+            break
+        mnt_key = norm_path_key(mnt)
+        fresh_cnt = 0
+        for entry in (pool.get("conversations") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            em = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+            st = str(entry.get("status") or "idle")
+            tv = int(entry.get("turns") or 0)
+            if em == mnt_key and st == "idle" and tv < max_turns:
+                fresh_cnt += 1
+        while fresh_cnt < target_fresh and len(created_ids) < max_refill:
+            if not force:
+                cur_idle, cur_locked = _query_user_idle_sec()
+                if cur_locked or (cur_idle is not None and cur_idle < min_idle):
+                    break
+            with fair_lock("maintain-refill", LOCK_PRIORITY_LOW, wait_sec=0.0) as locked:
+                if not locked:
+                    break
+                p_code, p_data = run_helper_json(["prepare-pool-slot", "--dir", mnt], timeout_sec=30.0)
+                if p_code == 0 and p_data.get("ok"):
+                    new_cid = str(p_data.get("conv_id") or "")
+                    if new_cid:
+                        p_now = load_pool()
+                        reap_dead_pool_leases(p_now)
+                        p_now.setdefault("conversations", {})[new_cid] = {
+                            "mount_dir": os.path.realpath(str(p_data.get("mount_dir") or mnt)),
+                            "user_alias": str(p_data.get("active_user_alias") or ""),
+                            "status": "idle",
+                            "owned_by_pool": True,
+                            "busy_pid": 0,
+                            "task_id": "",
+                            "turns": 0,
+                            "last_used_ts": time.time(),
+                        }
+                        save_pool(p_now)
+                        created_ids.append(new_cid)
+                        fresh_cnt += 1
+                else:
+                    errors.append(f"refill {mnt}: {p_data.get('error', p_code)}")
+                    break
+
+    out = {
+        "ok": True,
+        "user_idle_sec": idle_sec,
+        "deleted": deleted_ids,
+        "created": created_ids,
+        "target_fresh": target_fresh,
+        "max_retired": max_retired,
+        "errors": errors,
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_delete_conv(args) -> int:
+    if not args.conv_id:
+        eprint("错误：delete-conv 需要 --conv-id 参数")
+        return 2
+    ensure_state_dirs()
+    with fair_lock("delete-conv", LOCK_PRIORITY_LOW):
+        d_code, d_resp = run_helper_json(["delete-conv", "--conv-id", args.conv_id], timeout_sec=15.0)
+        if d_code == 0 and d_resp.get("ok") and d_resp.get("deleted"):
+            pool = load_pool()
+            if args.conv_id in (pool.get("conversations") or {}):
+                del pool["conversations"][args.conv_id]
+                save_pool(pool)
+    print(json.dumps(d_resp, ensure_ascii=False))
+    return 0 if (d_code == 0 and d_resp.get("ok")) else (d_code or 14)
 
 
 def cmd_status(args) -> int:
@@ -2746,7 +3017,16 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                healthy, h_code, h_err, _ = check_conv_health_locked(target_conv_id, pool)
+                prev_turns_f = int((pool.get("conversations", {}).get(target_conv_id) or {}).get("turns") or 0)
+                max_followup = get_max_followup_turns()
+                if prev_turns_f >= max_followup:
+                    healthy, h_code, h_err = (
+                        False,
+                        EXIT_CODE_CONV_UNHEALTHY,
+                        f"原会话 {target_conv_id} 已达追问上限（{prev_turns_f}/{max_followup} 轮），请新开一张白纸会话继续，避免上下文膨胀",
+                    )
+                else:
+                    healthy, h_code, h_err, _ = check_conv_health_locked(target_conv_id, pool)
                 if not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
@@ -2915,8 +3195,13 @@ def cmd_run(args) -> int:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
                         helper_args += ["--exclude-conv", cid]
-                    if allow_folder_menu or force_new_conv:
+                    # 1-Task-1-Blank-Sheet: if no pre-warmed 0-turn fresh sheet is available, auto-create a fresh sheet
+                    # rather than falling back to dirty retired multi-turn windows or asking the user to run prepare-pool.
+                    auto_fresh_new = (not preferred_convs) and (not os.environ.get("GEMINI_APP_RUN_DISABLE_AUTO_FRESH", "").strip())
+                    if allow_folder_menu or force_new_conv or auto_fresh_new:
                         helper_args.append("--allow-folder-menu")
+                    if force_new_conv or auto_fresh_new:
+                        helper_args.append("--force-new")
                     if allow_open_panel:
                         helper_args.append("--allow-open-panel")
 
@@ -2944,6 +3229,7 @@ def cmd_run(args) -> int:
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
                                 "user_alias": str(resp.get("active_user_alias") or active_user_alias or prev_entry_alias),
+                                "owned_by_pool": True,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -3658,8 +3944,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "maintain-pool", "delete-conv", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / maintain-pool / delete-conv / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -3672,6 +3958,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
+    p.add_argument("--max-refill", type=int, default=1, help="配合 maintain-pool 使用，单次空闲巡检最多补建的干净白纸槽数（默认 1）")
+    p.add_argument("--max-delete", type=int, default=2, help="配合 maintain-pool 使用，单次空闲巡检最多清理的超额退役会话数（默认 2）")
+    p.add_argument("--force", action="store_true", help="配合 maintain-pool 使用，忽略用户键鼠空闲阈值强制执行")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
@@ -3699,6 +3988,10 @@ def main() -> int:
         return cmd_setup_roots(args)
     if args.command == "prepare-pool":
         return cmd_prepare_pool(args)
+    if args.command == "maintain-pool":
+        return cmd_maintain_pool(args)
+    if args.command == "delete-conv":
+        return cmd_delete_conv(args)
     if args.command == "pool-status":
         return cmd_pool_status(args)
     if args.command == "pool-free":

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -28,7 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from auto_heal import run_auto_heal, summarize_watchdog_telemetry
 from cache_cleaner import ensure_mount_under_limit, read_cleanup_summary
-from daemon_client import ensure_daemon_running, ping_daemon
+from daemon_client import call_daemon, ensure_daemon_running, ping_daemon
 from platform_utils import (
     IS_WINDOWS,
     build_cli_cmd,
@@ -798,25 +799,73 @@ def _run_status(show_all: bool = False) -> dict:
 def _read_pool_summary() -> dict:
     pool_file = STATE_DIR / "conv_pool.json"
     if not pool_file.is_file():
-        return {"total": 0, "idle": 0, "busy": 0, "mounts": []}
+        return {"total": 0, "idle": 0, "busy": 0, "retired": 0, "mounts": []}
     try:
         data = json.loads(pool_file.read_text(encoding="utf-8"))
         convs = data.get("conversations") or {}
         idle = 0
         busy = 0
+        retired = 0
         mounts = set()
         for entry in convs.values():
             if not isinstance(entry, dict):
                 continue
             if entry.get("mount_dir"):
                 mounts.add(str(entry["mount_dir"]))
-            if entry.get("status") == "busy" and _pid_alive(int(entry.get("busy_pid") or 0)):
+            st = str(entry.get("status") or "idle")
+            if st == "busy" and _pid_alive(int(entry.get("busy_pid") or 0)):
                 busy += 1
+            elif st == "retired" or int(entry.get("turns") or 0) >= 1:
+                retired += 1
             else:
                 idle += 1
-        return {"total": idle + busy, "idle": idle, "busy": busy, "mounts": sorted(mounts)}
+        return {"total": idle + busy, "idle": idle, "busy": busy, "retired": retired, "mounts": sorted(mounts)}
     except Exception:
-        return {"total": 0, "idle": 0, "busy": 0, "mounts": []}
+        return {"total": 0, "idle": 0, "busy": 0, "retired": 0, "mounts": []}
+
+
+def _start_idle_pool_maintainer() -> None:
+    """Zero-touch background thread: when user keyboard/mouse is idle >=15s, keeps 3 fresh 0-turn blank sheets
+    warm and deletes oldest retired pool conversations once retired count exceeds 5."""
+    if os.environ.get("GEMINI_APP_DISABLE_IDLE_MAINTAINER", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if os.environ.get("GEMINI_APP_RUN_BIN", "").strip() and CLI_BIN.name != "gemini-app-run":
+        return
+
+    def _loop() -> None:
+        time.sleep(8.0)
+        while True:
+            try:
+                summary = _read_pool_summary()
+                target_fresh = max(1, min(6, int(os.environ.get("GEMINI_APP_RUN_TARGET_FRESH_SLOTS", "3") or "3")))
+                max_retired = max(1, int(os.environ.get("GEMINI_APP_RUN_MAX_RETIRED_HISTORY", "5") or "5"))
+                needs_work = (summary["idle"] < target_fresh) or (summary["retired"] > max_retired)
+                if needs_work and CLI_BIN.is_file():
+                    min_idle = float(os.environ.get("GEMINI_APP_RUN_IDLE_REFILL_SEC", "15.0") or "15.0")
+                    can_run = True
+                    if not IS_WINDOWS:
+                        handled, code, out = call_daemon("user-idle-sec", [], timeout_sec=2.0)
+                        if handled and code == 0 and out:
+                            obj = json.loads(out)
+                            if obj.get("screen_locked") or float(obj.get("user_idle_sec", 0.0)) < min_idle:
+                                can_run = False
+                        else:
+                            can_run = False
+                    if can_run:
+                        subprocess.run(
+                            build_cli_cmd(CLI_BIN, ["maintain-pool", "--max-refill", "1", "--max-delete", "2"]),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=45,
+                            env=_subprocess_env(),
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+                        )
+            except Exception:
+                pass
+            time.sleep(20.0)
+
+    t = threading.Thread(target=_loop, name="ga-idle-pool-maintainer", daemon=True)
+    t.start()
 
 
 def _run_stats(days: float = 7.0) -> dict:
@@ -943,6 +992,7 @@ def main() -> int:
 
     # Auto-start resident micro-kernel daemon inside trusted MCP host so Magpie/CLI share single TCC trust & <300ms RPC
     _ensure_resident_daemon_best_effort()
+    _start_idle_pool_maintainer()
 
     for raw in sys.stdin:
         line = raw.strip()

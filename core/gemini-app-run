@@ -2562,19 +2562,23 @@ def cmd_prepare_pool(args) -> int:
 
 
 def _query_user_idle_sec() -> tuple[float | None, bool]:
-    """Query macOS keyboard/mouse idle seconds and screen lock state via resident daemon (<2ms)."""
-    if IS_WINDOWS:
-        return 999.0, False
+    """Query keyboard/mouse idle seconds and screen lock state via resident daemon (<2ms)."""
     handled, code, out = call_daemon("user-idle-sec", [], timeout_sec=2.0)
     if handled and code == 0 and out:
         try:
             obj = json.loads(out)
-            return float(obj.get("user_idle_sec", 0.0)), bool(obj.get("screen_locked", False))
+            val = obj.get("user_idle_sec")
+            if val is None:
+                val = obj.get("idle_sec", 0.0)
+            return float(val), bool(obj.get("screen_locked", False))
         except Exception:
             pass
     c_code, c_data = run_helper_json(["user-idle-sec"], timeout_sec=3.0)
     if c_code == 0 and isinstance(c_data, dict):
-        return float(c_data.get("user_idle_sec", 0.0)), bool(c_data.get("screen_locked", False))
+        val = c_data.get("user_idle_sec")
+        if val is None:
+            val = c_data.get("idle_sec", 0.0)
+        return float(val), bool(c_data.get("screen_locked", False))
     return None, False
 
 

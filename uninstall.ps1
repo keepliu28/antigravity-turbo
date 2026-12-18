@@ -85,6 +85,15 @@ try {
   Remove-Item -Force $TmpPy -ErrorAction SilentlyContinue
 }
 
+# Stop any resident gemini-uia-helper.exe running from this install dir before removing files
+try {
+  $normTurbo = [System.IO.Path]::GetFullPath($TurboHome).TrimEnd('\')
+  Get-Process gemini-uia-helper -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and [System.IO.Path]::GetFullPath($_.Path).StartsWith($normTurbo, [System.StringComparison]::OrdinalIgnoreCase)
+  } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 150
+} catch {}
+
 # Remove shims & directories
 foreach ($shim in @("ag-turbo.cmd", "gemini-app-run.cmd", "geminidock.cmd")) {
   $p = Join-Path $BinDir $shim

@@ -126,6 +126,14 @@ if (-not $SkipCompile) {
       if (Test-Path $TmpExe) { Remove-Item -Force $TmpExe -ErrorAction SilentlyContinue }
       throw "Failed to compile gemini-uia-helper.exe (exit $LASTEXITCODE)"
     }
+    # Stop any resident gemini-uia-helper.exe from this install dir before replacing the binary
+    try {
+      $normOut = [System.IO.Path]::GetFullPath($HelperOut)
+      Get-Process gemini-uia-helper -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and [System.IO.Path]::GetFullPath($_.Path).Equals($normOut, [System.StringComparison]::OrdinalIgnoreCase)
+      } | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 150
+    } catch {}
     Move-Item -Force $TmpExe $HelperOut
     Write-Host "Compiled gemini-uia-helper.exe successfully." -ForegroundColor Green
   } else {

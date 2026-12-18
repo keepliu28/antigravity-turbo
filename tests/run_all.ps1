@@ -42,6 +42,81 @@ if ((Test-Path $Csc) -and (Test-Path (Join-Path $Wpf "UIAutomationClient.dll")))
     if ($LASTEXITCODE -ne 0) { throw "uia_helper.cs compile failed" }
     $stOut = & $TmpExe self-test-paths
     if ($LASTEXITCODE -ne 0) { throw "uia_helper self-test-paths failed: $stOut" }
+
+    # Regression guard 1: no SendKeys.SendWait deadlock, no JavaScriptSerializer `as object[]` bug, try-wrapped Console encoding, and v2.5.0 Windows parity
+    $uiaSrc = Get-Content (Join-Path $RepoDir "core\uia_helper.cs") -Raw -Encoding UTF8
+    if ($uiaSrc -match "SendKeys\.SendWait") { throw "uia_helper.cs must use Win32 keybd_event instead of SendKeys.SendWait" }
+    if ($uiaSrc -match "as object\[\]") { throw "uia_helper.cs must use `as System.Collections.IList` for JavaScriptSerializer arrays" }
+    if ($uiaSrc -notmatch "try\s*\{\s*Console\.OutputEncoding") { throw "uia_helper.cs must try/catch Console.OutputEncoding for headless daemon launches" }
+    if ($uiaSrc -notmatch "GetLastInputInfo") { throw "uia_helper.cs must implement Win32 GetLastInputInfo for user-idle-sec" }
+    if ($uiaSrc -notmatch '"--force-new"') { throw "uia_helper.cs must support dispatch --force-new" }
+    if ($uiaSrc -notmatch '"stale_conv_ids"') { throw "uia_helper.cs must report stale_conv_ids" }
+    if ($uiaSrc -notmatch 'case "delete-conv":') { throw "uia_helper.cs must implement delete-conv subcommand" }
+    if ($uiaSrc -notmatch "MaxAllowedServerInstances" -or $uiaSrc -notmatch "UiWriteLock") { throw "uia_helper.cs daemon must be non-blocking with UiWriteLock" }
+
+    # Regression guard 1b: live execution of user-idle-sec and delete-conv validation
+    $idleRaw = (& $TmpExe user-idle-sec) -join "`n"
+    $idleObj = $idleRaw | ConvertFrom-Json
+    if (-not $idleObj.ok -or $null -eq $idleObj.user_idle_sec -or $null -eq $idleObj.idle_sec) { throw "uia_helper user-idle-sec failed: $idleRaw" }
+    $delOut = (& $TmpExe delete-conv) -join "`n"
+    if ($LASTEXITCODE -ne 2 -or ($delOut -notmatch '"deleted"\s*:\s*false')) { throw "uia_helper delete-conv missing-arg guard failed: $delOut" }
+
+    # Regression guard 1c: Named Pipe daemon non-blocking ping (with user_idle_sec) + user-idle-sec + clean shutdown
+    $TestPipe = "ag-turbo-test-pipe-$PID"
+    $daemonProc = Start-Process -FilePath $TmpExe -ArgumentList @("daemon", "--pipe", $TestPipe) -PassThru -WindowStyle Hidden
+    try {
+      Start-Sleep -Milliseconds 350
+      $PyPipeTest = @'
+import json, sys, time
+pipe_path = r"\\.\pipe\\" + sys.argv[1]
+def call_pipe(cmd):
+    for _ in range(15):
+        try:
+            with open(pipe_path, "r+b", buffering=0) as f:
+                f.write((json.dumps({"cmd": cmd, "args": [], "timeout_sec": 5}) + "\n").encode("utf-8"))
+                line = f.readline().decode("utf-8", errors="replace").strip()
+                return json.loads(line)
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"pipe connect failed for {cmd}")
+p1 = call_pipe("ping")
+po = json.loads(p1["stdout"])
+assert po["ok"] is True and "user_idle_sec" in po and "idle_sec" in po and "screen_locked" in po, po
+p2 = call_pipe("user-idle-sec")
+uo = json.loads(p2["stdout"])
+assert uo["ok"] is True and float(uo["user_idle_sec"]) >= 0 and float(uo["idle_sec"]) >= 0, uo
+p3 = call_pipe("shutdown")
+assert p3["exit_code"] == 0, p3
+print("DAEMON PIPE PING & USER-IDLE-SEC PASSED!")
+'@
+      $PyPipeTest | & $PythonExe - $TestPipe
+      if ($LASTEXITCODE -ne 0) { throw "Named Pipe daemon test failed" }
+    } finally {
+      if ($daemonProc -and -not $daemonProc.HasExited) {
+        $daemonProc.WaitForExit(2000) | Out-Null
+        if (-not $daemonProc.HasExited) { Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue }
+      }
+    }
+
+    # Regression guard 2: ReadBridgeRoots roundtrip via temporary GEMINI_APP_RUN_STATE_DIR
+    $TmpState = Join-Path ([System.IO.Path]::GetTempPath()) "ag-turbo-uia-state-$PID"
+    New-Item -ItemType Directory -Force -Path $TmpState | Out-Null
+    $oldState = $env:GEMINI_APP_RUN_STATE_DIR
+    try {
+      $env:GEMINI_APP_RUN_STATE_DIR = $TmpState
+      $connOut = & $TmpExe connect-folder --dir $RepoDir
+      if ($LASTEXITCODE -ne 0) { throw "uia_helper connect-folder failed: $connOut" }
+      $rmOut = & $TmpExe resolve-mount --dir $RepoDir
+      if ($LASTEXITCODE -ne 0 -or ($rmOut -notmatch '"ok"\s*:\s*true') -or ($rmOut -notmatch '"folder_mode"\s*:\s*"bridge"')) { throw "uia_helper resolve-mount failed to read bridge_roots.json: $rmOut" }
+    } finally {
+      if ($null -eq $oldState) { Remove-Item Env:GEMINI_APP_RUN_STATE_DIR -ErrorAction SilentlyContinue } else { $env:GEMINI_APP_RUN_STATE_DIR = $oldState }
+      Remove-Item -Recurse -Force $TmpState -ErrorAction SilentlyContinue
+    }
+
+    # Regression guard 3: smoke_test.py must not pass invalid "run" subcommand to gemini-app-run
+    $smokeSrc = Get-Content (Join-Path $RepoDir "tools\smoke_test.py") -Raw -Encoding UTF8
+    if ($smokeSrc -match 'str\(ga_cli\),\s*"run"') { throw "smoke_test.py must invoke gemini-app-run without invalid 'run' positional arg" }
+
     Write-Host "UIA HELPER COMPILE & SELF-TEST PASSED! $stOut" -ForegroundColor Green
   } finally {
     Remove-Item -Force $TmpExe -ErrorAction SilentlyContinue

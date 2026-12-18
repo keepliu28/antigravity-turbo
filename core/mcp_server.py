@@ -843,14 +843,16 @@ def _start_idle_pool_maintainer() -> None:
                 if needs_work and CLI_BIN.is_file():
                     min_idle = float(os.environ.get("GEMINI_APP_RUN_IDLE_REFILL_SEC", "15.0") or "15.0")
                     can_run = True
-                    if not IS_WINDOWS:
-                        handled, code, out = call_daemon("user-idle-sec", [], timeout_sec=2.0)
-                        if handled and code == 0 and out:
-                            obj = json.loads(out)
-                            if obj.get("screen_locked") or float(obj.get("user_idle_sec", 0.0)) < min_idle:
-                                can_run = False
-                        else:
+                    handled, code, out = call_daemon("user-idle-sec", [], timeout_sec=2.0)
+                    if handled and code == 0 and out:
+                        obj = json.loads(out)
+                        idle_val = obj.get("user_idle_sec")
+                        if idle_val is None:
+                            idle_val = obj.get("idle_sec", 0.0)
+                        if obj.get("screen_locked") or float(idle_val) < min_idle:
                             can_run = False
+                    else:
+                        can_run = False
                     if can_run:
                         subprocess.run(
                             build_cli_cmd(CLI_BIN, ["maintain-pool", "--max-refill", "1", "--max-delete", "2"]),

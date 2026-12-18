@@ -746,7 +746,7 @@ def check_live_ga_roundtrip(base_dir: Path, target_dir: Path | None) -> dict[str
     t0 = time.monotonic()
     try:
         res = _run(
-            [sys.executable, str(ga_cli), "run", "--dir", str(work_dir), "--brief", str(brief_path), "--timeout", "120"],
+            [sys.executable, str(ga_cli), "--dir", str(work_dir), "--brief", str(brief_path), "--timeout", "3"],
             timeout=140,
         )
         elapsed = time.monotonic() - t0

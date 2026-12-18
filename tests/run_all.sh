@@ -152,6 +152,52 @@ print("{result_file}")
 
     proc.terminate()
     print(f"ALL CACHE_CLEANER + MCP V2.3 RETRY/WATCHDOG TESTS PASSED! dispatch_async={ms:.1f}ms")
+
+# 3c. Verify turn-cap rotation, fresh-first pool pruning & low-risk backup poll backoff
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("ga_run_mod", str(repo_dir / "core" / "gemini-app-run"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+ga_run = importlib.util.module_from_spec(spec)
+loader.exec_module(ga_run)
+
+with tempfile.TemporaryDirectory() as rtd:
+    rtd_p = Path(rtd)
+    orig_state_dir = ga_run.STATE_DIR
+    orig_tasks_dir = ga_run.TASKS_DIR
+    ga_run.STATE_DIR = rtd_p
+    ga_run.TASKS_DIR = rtd_p / "tasks"
+    ga_run.TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        mnt = str(rtd_p / "ws")
+        pool = {
+            "conversations": {
+                "c_aged": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 18, "last_used_ts": 900.0, "last_done": True, "last_outcome": "done"},
+                "c_fresh": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done", "reserved_until": time.time() + 3600},
+                "c_mid": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 3, "last_used_ts": 500.0, "last_done": True, "last_outcome": "done"},
+            }
+        }
+        pref, excl = ga_run.pool_candidates_for_mount(pool, mnt)
+        assert pref == ["c_mid", "c_fresh", "c_aged"], f"Fresh slots must outrank aged slot: {pref}"
+
+        pool_prune = {
+            "conversations": {
+                "c_aged": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 18, "last_used_ts": 900.0, "last_done": True, "last_outcome": "done"},
+                "c_fresh": {"mount_dir": mnt, "status": "idle", "busy_pid": 0, "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+            }
+        }
+        pruned_n = ga_run.prune_idle_pool_entries(pool_prune, max_idle_per_mount=1)
+        assert pruned_n == 1 and "c_fresh" in pool_prune["conversations"] and "c_aged" not in pool_prune["conversations"], pool_prune
+
+        (rtd_p / "mount_file_counts.json").write_text(json.dumps({
+            mnt: {"mount_dir": mnt, "total_files": 18000},
+            mnt + "_big": {"mount_dir": mnt + "_big", "total_files": 82000},
+        }), encoding="utf-8")
+        assert ga_run.get_backup_check_interval_sec(mnt) == ga_run.BACKUP_CHECK_LOW_RISK_INTERVAL_SEC
+        assert ga_run.get_backup_check_interval_sec(mnt + "_big") == ga_run.BACKUP_CHECK_INTERVAL_SEC
+        print("TURN-CAP ROTATION & SMART BACKUP POLL TESTS PASSED!")
+    finally:
+        ga_run.STATE_DIR = orig_state_dir
+        ga_run.TASKS_DIR = orig_tasks_dir
 PY
 
 echo "=== 4. 沙盒安装 → 幂等重装 → 无痕卸载往返验证 ==="

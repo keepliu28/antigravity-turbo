@@ -94,6 +94,9 @@ MIN_POLL_SEC = 0.5
 DONE_RECHECK_DELAY_SEC = 0.3
 # 依据: 等待 result.md 期间定期后台检查晚弹的备份上限提示卡片,兼顾响应速度与 AX 查询开销; 实测: 单次检查 <50ms 且非阻塞拿锁不卡并发派发; 未验证: 15 并发满载下最优检查间隔
 BACKUP_CHECK_INTERVAL_SEC = 4.0
+# 依据: 当挂载目录文件数明显低于 100k 备份上限（<70k）时将备份弹窗轮询降频到 30s，避免高频 AX 扫描占锁
+BACKUP_CHECK_LOW_RISK_INTERVAL_SEC = 30.0
+BACKUP_CHECK_HIGH_FILE_COUNT = 70000
 # 依据: 允许单元测试调低备份提示巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
 MIN_BACKUP_CHECK_INTERVAL_SEC = 0.2
 # 依据: 每 60 秒用侧边栏 desc / 正文 stop_button 轻量检查本件会话是否仍在跑,2 分钟内发现提前结束且巡检成本低; 实测: 单次 AX 轻量查询 <50ms,无截屏无全量 dump; 未验证: 15 并发满载下最优巡检间隔
@@ -173,6 +176,9 @@ MIN_LOCK_BUSY_ALERT_SEC = 0.2
 MAX_IDLE_CONVS_PER_MOUNT = 3
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
+# 依据: 实测单会话累积到 15+ 轮后 SwiftUI AX 树膨胀导致派发耗时飙升；软上限 8 轮后自动让位给低轮数轻槽位
+MAX_TURNS_PER_CONV = 8
+MIN_TURNS_PER_CONV = 1
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
 HELPER_METRICS_MAX_LINES = 200
 # 依据: 超过 200 条时截断保留最新 100 条，避免每次写入都重写文件
@@ -415,6 +421,16 @@ def get_max_idle_convs_per_mount() -> int:
         except ValueError:
             pass
     return MAX_IDLE_CONVS_PER_MOUNT
+
+
+def get_max_turns_per_conv() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_MAX_TURNS_PER_CONV", "").strip()
+    if raw:
+        try:
+            return max(MIN_TURNS_PER_CONV, int(raw))
+        except ValueError:
+            pass
+    return MAX_TURNS_PER_CONV
 
 
 _TICKET_SEQ = itertools.count(1)
@@ -1651,7 +1667,8 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
     if not isinstance(convs, dict) or len(convs) <= limit:
         return 0
     now = time.time()
-    by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
+    max_turns = get_max_turns_per_conv()
+    by_mount: dict[str, list[tuple[int, int, int, float, str]]] = {}
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict):
             continue
@@ -1668,10 +1685,12 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         healthy = (last_done is not False) and (last_outcome in ("", "done"))
+        turns_val = int(entry.get("turns") or 0)
         by_mount.setdefault(mount_key, []).append((
             0 if healthy else 1,
+            0 if turns_val < max_turns else 1,
+            turns_val,
             -float(entry.get("last_used_ts") or 0.0),
-            int(entry.get("turns") or 0),
             cid,
         ))
     pruned = 0
@@ -1679,7 +1698,7 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         if len(entries) <= limit:
             continue
         entries.sort()
-        for _health_rank, _neg_ts, _turns, cid in entries[limit:]:
+        for _health_rank, _aged_rank, _turns, _neg_ts, cid in entries[limit:]:
             if cid in convs:
                 del convs[cid]
                 pruned += 1
@@ -1741,9 +1760,11 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
     """
     mount_canon = norm_path_key(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
+    max_turns = get_max_turns_per_conv()
     now = time.time()
     preferred_unreserved = []
     preferred_reserved = []
+    aged_fallback = []
     excluded = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
@@ -1768,8 +1789,12 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
             excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
-            tup = (int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid)
-            if reserved_until > now:
+            turns_val = int(entry.get("turns") or 0)
+            tup = (turns_val, float(entry.get("last_used_ts") or 0.0), cid)
+            if turns_val >= max_turns:
+                # Over turn soft-cap: keep only as last-resort fallback behind all fresh slots
+                aged_fallback.append((1 if reserved_until > now else 0, turns_val, float(entry.get("last_used_ts") or 0.0), cid))
+            elif reserved_until > now:
                 # Soft reservation: keep idle slots available as fallback so single-slot pools never self-starve
                 preferred_reserved.append(tup)
             else:
@@ -1778,7 +1803,12 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
             excluded.append(cid)
     preferred_unreserved.sort(key=lambda x: (x[0], x[1], x[2]))
     preferred_reserved.sort(key=lambda x: (x[0], x[1], x[2]))
-    preferred_ids = [x[2] for x in preferred_unreserved] + [x[2] for x in preferred_reserved]
+    aged_fallback.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    preferred_ids = (
+        [x[2] for x in preferred_unreserved]
+        + [x[2] for x in preferred_reserved]
+        + [x[3] for x in aged_fallback]
+    )
     return preferred_ids, sorted(set(excluded))
 
 
@@ -1946,13 +1976,39 @@ def cmd_check(_args) -> int:
     return code if code != 0 else 1
 
 
-def get_backup_check_interval_sec() -> float:
+def _cached_mount_file_count(mount_dir: str) -> int | None:
+    if not mount_dir:
+        return None
+    mc_file = STATE_DIR / "mount_file_counts.json"
+    if not mc_file.is_file():
+        return None
+    try:
+        data = json.loads(mc_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        target_key = norm_path_key(mount_dir)
+        for k, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            cand_dir = str(entry.get("mount_dir") or k)
+            if norm_path_key(cand_dir) == target_key:
+                cnt = int(entry.get("total_files") or 0)
+                return cnt if cnt > 0 else None
+    except Exception:
+        return None
+    return None
+
+
+def get_backup_check_interval_sec(mount_dir: str = "") -> float:
     raw = os.environ.get("GEMINI_APP_RUN_BACKUP_CHECK_SEC")
     if raw:
         try:
             return max(MIN_BACKUP_CHECK_INTERVAL_SEC, float(raw))
         except ValueError:
             pass
+    file_count = _cached_mount_file_count(mount_dir)
+    if file_count is not None and file_count < BACKUP_CHECK_HIGH_FILE_COUNT:
+        return BACKUP_CHECK_LOW_RISK_INTERVAL_SEC
     return BACKUP_CHECK_INTERVAL_SEC
 
 
@@ -2868,6 +2924,16 @@ def cmd_run(args) -> int:
                         helper_args,
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                     )
+                    stale_ids = resp.get("stale_conv_ids") if isinstance(resp, dict) else None
+                    if isinstance(stale_ids, list) and stale_ids:
+                        convs_map = pool.setdefault("conversations", {})
+                        evicted_any = False
+                        for scid in stale_ids:
+                            if scid in convs_map and scid != resp.get("conv_id"):
+                                del convs_map[scid]
+                                evicted_any = True
+                        if evicted_any:
+                            save_pool(pool)
                     if code == 0 and resp.get("ok"):
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -3001,7 +3067,7 @@ def cmd_run(args) -> int:
         f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（超时 {args.timeout} 分钟）..."
     )
 
-    backup_check_sec = get_backup_check_interval_sec()
+    backup_check_sec = get_backup_check_interval_sec(actual_mount)
     last_backup_check_ts = time.time()
     continue_check_sec = get_continue_check_interval_sec()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()

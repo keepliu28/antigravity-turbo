@@ -65,9 +65,10 @@ export function buildProactiveRadarNotice({
       const recent = dispatches.slice(-10);
       if (recent.length >= 4) {
         const fails = recent.filter((r) => !r.ok).length;
-        const durs = recent.map((r) => Number(r.duration_sec || 0)).sort((a, b) => a - b);
-        const median = durs[Math.floor(durs.length / 2)] || 0;
-        if (fails >= 2) {
+        const durs = recent.filter((r) => r.ok).map((r) => Number(r.duration_sec || 0)).sort((a, b) => a - b);
+        const median = durs.length >= 3 ? durs[Math.floor(durs.length / 2)] || 0 : 0;
+        const lastOk = Boolean(recent[recent.length - 1]?.ok);
+        if (fails >= 2 && !lastOk) {
           findings.push(`近${recent.length}次GA派发失败${fails}次(>${Math.round((fails * 100) / recent.length)}%)`);
         } else if (median >= 4.0) {
           findings.push(`GA派发中位耗时${median.toFixed(1)}s偏慢(目标<1.5s)`);

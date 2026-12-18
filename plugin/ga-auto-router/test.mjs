@@ -271,18 +271,21 @@ try {
   // Proactive radar detects recent dispatch failure spike & 2h cooldown deduplicates
   const hmFile = path.join(tmpState, "helper_metrics.jsonl");
   const nowSec = now / 1000;
-  fs.writeFileSync(
-    hmFile,
-    [
-      { ts: nowSec - 60, subcmd: "dispatch", duration_sec: 1.2, ok: true, code: 0 },
-      { ts: nowSec - 50, subcmd: "dispatch", duration_sec: 15.0, ok: false, code: 13 },
-      { ts: nowSec - 40, subcmd: "dispatch", duration_sec: 14.0, ok: false, code: 13 },
-      { ts: nowSec - 30, subcmd: "dispatch", duration_sec: 1.0, ok: true, code: 0 },
-    ]
-      .map((r) => JSON.stringify(r))
-      .join("\n") + "\n",
-    "utf8",
-  );
+  const writeHm = (rows) => fs.writeFileSync(hmFile, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  // Already recovered (latest dispatch ok) => stay quiet, no stale alarm (12-18 false alarm guard)
+  writeHm([
+    { ts: nowSec - 60, subcmd: "dispatch", duration_sec: 1.2, ok: true, code: 0 },
+    { ts: nowSec - 50, subcmd: "dispatch", duration_sec: 15.0, ok: false, code: 13 },
+    { ts: nowSec - 40, subcmd: "dispatch", duration_sec: 14.0, ok: false, code: 13 },
+    { ts: nowSec - 30, subcmd: "dispatch", duration_sec: 1.0, ok: true, code: 0 },
+  ]);
+  assert.equal(buildProactiveRadarNotice({ stateDir: tmpState, nowMs: now, appRunning: false }), "", "radar must not alarm after recovery");
+  writeHm([
+    { ts: nowSec - 60, subcmd: "dispatch", duration_sec: 1.2, ok: true, code: 0 },
+    { ts: nowSec - 50, subcmd: "dispatch", duration_sec: 1.0, ok: true, code: 0 },
+    { ts: nowSec - 40, subcmd: "dispatch", duration_sec: 15.0, ok: false, code: 13 },
+    { ts: nowSec - 30, subcmd: "dispatch", duration_sec: 14.0, ok: false, code: 13 },
+  ]);
   const radar1 = buildProactiveRadarNotice({ stateDir: tmpState, nowMs: now, appRunning: false });
   assert.match(radar1, /PROACTIVE-RADAR/);
   assert.match(radar1, /失败2次/);

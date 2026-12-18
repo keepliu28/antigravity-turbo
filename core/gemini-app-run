@@ -3002,8 +3002,11 @@ def cmd_run(args) -> int:
     code = 13
     resp: dict = {}
     redispatch_count = 0
+    pool_busy_count = 0
+    MAX_POOL_BUSY_RETRIES = 3
     force_new_conv = False
     local_excluded_convs: set[str] = set()
+    last_preferred_convs: list[str] = []
     dispatch_enter_ts: float | None = None
     if target_conv_id:
         with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
@@ -3186,6 +3189,7 @@ def cmd_run(args) -> int:
                     excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
                     preferred_convs = [c for c in preferred_convs if c not in excluded_set]
                     excluded_convs = sorted(excluded_set)
+                last_preferred_convs = list(preferred_convs)
 
                 rem_dispatch = dispatch_deadline_ts - time.time()
                 if rem_dispatch <= 0:
@@ -3276,6 +3280,36 @@ def cmd_run(args) -> int:
                 )
                 continue
             if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
+                pool_busy_count += 1
+                if pool_busy_count == 1:
+                    # 首次 pool_all_busy 先就地驱逐侧栏已消失的幽灵槽位（12-18 实测：3 个幽灵槽让单次派发空转 474s）
+                    try:
+                        subprocess.run(
+                            [sys.executable, str(SCRIPT_DIR / "auto_heal.py"), "--dir", str(mount_dir or project_dir), "--reason", "pool_all_busy"],
+                            capture_output=True, timeout=20,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                        )
+                    except Exception:
+                        pass
+                if pool_busy_count >= 2 and not force_new_conv:
+                    if last_preferred_convs:
+                        local_excluded_convs.update(last_preferred_convs)
+                    force_new_conv = True
+                    eprint(
+                        f"[gemini-app-run] 警告：任务 {task_id} 连续 {pool_busy_count} 次遇到 pool_all_busy，"
+                        f"已排除阻塞会话并改开新空白会话（防侧边栏死循环）。"
+                    )
+                    time.sleep(min(poll_sec, 2.0))
+                    continue
+                if pool_busy_count >= MAX_POOL_BUSY_RETRIES:
+                    resp = {
+                        "ok": False,
+                        "code": 13,
+                        "pool_all_busy": True,
+                        "error": f"连续 {pool_busy_count} 次派发遇到 pool_all_busy（含强开新会话），已触发防死循环熔断退出",
+                    }
+                    eprint(f"[gemini-app-run] 熔断：{resp['error']}")
+                    break
                 # 依据: 启用 steer-file 时轮询间隔上限 2.0s，确保中途插话及时响应且不过度占 CPU。
                 time.sleep(min(poll_sec, 2.0))
                 continue

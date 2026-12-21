@@ -400,7 +400,42 @@ print(json.dumps(out))
         mst2 = json.loads(mock_state_file.read_text(encoding="utf-8"))
         assert mst2["created_count"] == 2 and mst2["renamed"]["sidebar.conversation.c_bound_2"] == "✅ 自愈重建窗口", mst2
 
-        print("1-TASK-1-SHEET, RETIRED-5 GC, SMART BACKUP POLL & 1:1 SESSION AFFINITY CHAOS TESTS PASSED!")
+        # Verify automatic summary handover + same-title inheritance on 2x latency doubling & timeout!
+        res_sample = rtd_p / "sample_res.md"
+        res_sample.write_text("状态: ok\n完成接口鉴权改造与单测\nDONE\n", encoding="utf-8")
+        ga_run.upsert_session_binding("agy:roll-1", str(ws_dir), "u1", "sidebar.conversation.c_slow_1", desired_title="🔄 鉴权模块 | 压测调优", synced_title="🔄 鉴权模块 | 压测调优", inc_turn=True)
+        b_t1 = ga_run.record_session_turn_outcome("agy:roll-1", str(ws_dir), "u1", conv_id="sidebar.conversation.c_slow_1", task_id="t1", outcome="done", elapsed_sec=18.0, result_path=res_sample)
+        assert b_t1["rollover_needed"] is False and b_t1["baseline_elapsed_sec"] == 18.0, b_t1
+        b_t2 = ga_run.record_session_turn_outcome("agy:roll-1", str(ws_dir), "u1", conv_id="sidebar.conversation.c_slow_1", task_id="t2", outcome="done", elapsed_sec=42.0, result_path=res_sample)
+        assert b_t2["rollover_needed"] is True and "耗时翻倍" in b_t2["rollover_reason"], b_t2
+
+        # Also verify timeout immediately flags rollover_needed
+        ga_run.upsert_session_binding("agy:roll-to", str(ws_dir), "u1", "sidebar.conversation.c_to_1", desired_title="🔄 超时换窗测试", inc_turn=True)
+        b_to = ga_run.record_session_turn_outcome("agy:roll-to", str(ws_dir), "u1", conv_id="sidebar.conversation.c_to_1", task_id="t_to", outcome="timeout", elapsed_sec=900.0)
+        assert b_to["rollover_needed"] is True and "超时" in b_to["rollover_reason"], b_to
+
+        # End-to-end CLI rollover test: c_bound_2 in agy:win-A flagged with latency doubling -> next run WITHOUT --conv-title must open c_bound_3, inject carryover summary into brief.md, and inherit exact title "✅ 自愈重建窗口"!
+        e2e_sb_file = e2e_state / "session_bindings.json"
+        e2e_sb = json.loads(e2e_sb_file.read_text(encoding="utf-8"))
+        for _k, _v in e2e_sb.get("bindings", {}).items():
+            if _v.get("session_key") == "agy:win-A":
+                _v["rollover_needed"] = True
+                _v["rollover_reason"] = "单窗耗时翻倍(65.0s vs 基线22.0s)"
+                _v["recent_summaries"] = [{"task_id": "20261221-01", "conv_id": "sidebar.conversation.c_bound_2", "outcome": "done", "elapsed_sec": 65.0, "result_path": "/tmp/r1.md", "summary": "已完成前序核心状态机重构"}]
+        e2e_sb_file.write_text(json.dumps(e2e_sb, ensure_ascii=False, indent=2), encoding="utf-8")
+        brief4 = rtd_p / "b4.md"; brief4.write_text("Execute Phase 4 cleanly\n", encoding="utf-8")
+        r4 = subprocess.run(["python3", cli_script, "--dir", str(ws_dir), "--brief", str(brief4), "--session-key", "agy:win-A"], env=e2e_env, capture_output=True, text=True)
+        assert r4.returncode == 0, (r4.returncode, r4.stderr)
+        r4_res_path = Path(r4.stdout.strip())
+        r4_brief_copy = (r4_res_path.parent / "brief.md").read_text(encoding="utf-8")
+        assert "【同项目前序窗口自动结转摘要】" in r4_brief_copy and "已完成前序核心状态机重构" in r4_brief_copy and "Execute Phase 4 cleanly" in r4_brief_copy, r4_brief_copy
+        mst3 = json.loads(mock_state_file.read_text(encoding="utf-8"))
+        assert mst3["created_count"] == 3 and mst3["renamed"]["sidebar.conversation.c_bound_3"] == "✅ 自愈重建窗口", mst3
+        e2e_sb_after = json.loads(e2e_sb_file.read_text(encoding="utf-8"))
+        win_a_after = [v for v in e2e_sb_after["bindings"].values() if v.get("session_key") == "agy:win-A"][0]
+        assert win_a_after["conv_id"] == "sidebar.conversation.c_bound_3" and win_a_after["turns"] == 1 and win_a_after["rollover_needed"] is False and win_a_after["rollover_count"] == 1, win_a_after
+
+        print("1-TASK-1-SHEET, RETIRED-5 GC, SMART BACKUP POLL & 1:1 SESSION AFFINITY + SUMMARY ROLLOVER TESTS PASSED!")
     finally:
         ga_run.STATE_DIR = orig_state_dir
         ga_run.TASKS_DIR = orig_tasks_dir

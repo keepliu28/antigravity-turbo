@@ -306,40 +306,74 @@ try {
   const radar2 = buildProactiveRadarNotice({ stateDir: tmpState, nowMs: now + 5000, appRunning: false });
   assert.equal(radar2, "", "radar must respect 2h cooldown for identical signature");
 
-  // 11. Zero-latency Deep-Think PreInvocation inline router (works even when GA is offline or unmounted!)
-  const dtIgnore = await buildDeepThinkPreRouteNotice({ inputText: "git status", cwd: "/tmp/unmounted" });
-  assert.equal(dtIgnore, "", "trivial command must stay silent");
-  const dtXpostDefer = await buildDeepThinkPreRouteNotice({ inputText: "/xpost 写篇推文", cwd: "/tmp/unmounted" });
-  assert.equal(dtXpostDefer, "", "explicit /xpost must defer cleanly without collision");
-  const dtForceGaDefer = await buildDeepThinkPreRouteNotice({
-    inputText: "丢给 GA 后台跑一下思路卡死破界调研",
-    cwd: "/tmp/unmounted",
-  });
-  assert.equal(dtForceGaDefer, "", "explicit FORCE_B GA offload must never inject conflicting explore stop");
-  const dtM1 = await buildDeepThinkPreRouteNotice({
-    inputText: "先别改代码，帮我把这段大白话打磨成高水平 Prompt：自动归档发票",
-    cwd: "/tmp/unmounted",
-  });
-  assert.match(dtM1, /\[DEEP-THINK·0ms预路由\]/);
-  assert.match(dtM1, /mode=M1/);
-  assert.match(dtM1, /align\.md/);
+  // 11. Zero-latency Deep-Think PreInvocation inline router (self-contained mock skillDir so clean Windows/macOS CI runners pass without host ~/.gemini skills!)
+  const mockDtDir = fs.mkdtempSync(path.join(os.tmpdir(), "ga-dt-skill-"));
+  try {
+    fs.mkdirSync(path.join(mockDtDir, "scripts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(mockDtDir, "scripts", "dt.mjs"),
+      `export function runRoute(text) {
+        if (/打磨成高水平\\s*Prompt/i.test(text)) {
+          return { ok: true, mode: "M1", state: "explore", explicit: false, readRefs: ["references/align.md"], askOptions: [] };
+        }
+        if (/还没想好.*提前做好/.test(text)) {
+          return {
+            ok: true,
+            mode: "M3",
+            state: "explore",
+            explicit: false,
+            antiJumpStartTriggered: true,
+            readRefs: ["references/spike.md"],
+            askOptions: ["(Recommended) 先对比方案", "不用先梳理，按常规方式直接开干"],
+          };
+        }
+        if (/^\\/deep-think\\s+M3/i.test(text)) {
+          return { ok: true, mode: "M3", state: "execute", explicit: true, readRefs: ["references/spike.md", "references/red-team.md"], askOptions: [] };
+        }
+        return { ok: true, mode: "ignore", state: "ignore", readRefs: [] };
+      }\n`,
+      "utf8",
+    );
+    const dtIgnore = await buildDeepThinkPreRouteNotice({ inputText: "git status", cwd: "/tmp/unmounted", skillDir: mockDtDir });
+    assert.equal(dtIgnore, "", "trivial command must stay silent");
+    const dtXpostDefer = await buildDeepThinkPreRouteNotice({ inputText: "/xpost 写篇推文", cwd: "/tmp/unmounted", skillDir: mockDtDir });
+    assert.equal(dtXpostDefer, "", "explicit /xpost must defer cleanly without collision");
+    const dtForceGaDefer = await buildDeepThinkPreRouteNotice({
+      inputText: "丢给 GA 后台跑一下思路卡死破界调研",
+      cwd: "/tmp/unmounted",
+      skillDir: mockDtDir,
+    });
+    assert.equal(dtForceGaDefer, "", "explicit FORCE_B GA offload must never inject conflicting explore stop");
+    const dtM1 = await buildDeepThinkPreRouteNotice({
+      inputText: "先别改代码，帮我把这段大白话打磨成高水平 Prompt：自动归档发票",
+      cwd: "/tmp/unmounted",
+      skillDir: mockDtDir,
+    });
+    assert.match(dtM1, /\[DEEP-THINK·0ms预路由\]/);
+    assert.match(dtM1, /mode=M1/);
+    assert.match(dtM1, /align\.md/);
 
-  const dtMixed = await buildDeepThinkPreRouteNotice({
-    inputText: "我还没想好要不要换架构，你先看看怎么弄，当然也可以提前做好",
-    cwd: "/tmp/unmounted",
-  });
-  assert.match(dtMixed, /state=explore/);
-  assert.match(dtMixed, /防抢跑护栏/);
-  assert.match(dtMixed, /ask_question/);
+    const dtMixed = await buildDeepThinkPreRouteNotice({
+      inputText: "我还没想好要不要换架构，你先看看怎么弄，当然也可以提前做好",
+      cwd: "/tmp/unmounted",
+      skillDir: mockDtDir,
+    });
+    assert.match(dtMixed, /state=explore/);
+    assert.match(dtMixed, /防抢跑护栏/);
+    assert.match(dtMixed, /ask_question/);
 
-  const dtExplicitExec = await buildDeepThinkPreRouteNotice({
-    inputText: "/deep-think M3 用原生流程做一套并发状态机",
-    cwd: "/tmp/unmounted",
-  });
-  assert.match(dtExplicitExec, /mode=M3/);
-  assert.match(dtExplicitExec, /state=execute/);
-  assert.match(dtExplicitExec, /spike\.md/);
-  assert.match(dtExplicitExec, /red-team\.md/);
+    const dtExplicitExec = await buildDeepThinkPreRouteNotice({
+      inputText: "/deep-think M3 用原生流程做一套并发状态机",
+      cwd: "/tmp/unmounted",
+      skillDir: mockDtDir,
+    });
+    assert.match(dtExplicitExec, /mode=M3/);
+    assert.match(dtExplicitExec, /state=execute/);
+    assert.match(dtExplicitExec, /spike\.md/);
+    assert.match(dtExplicitExec, /red-team\.md/);
+  } finally {
+    fs.rmSync(mockDtDir, { recursive: true, force: true });
+  }
 
   // 12. Zero-Prewarm Session-Bound Mode: connected_mounts.json keeps auto-router active with 0 idle slots, and Stop never spawns heal when busy === 0
   const zeroSlotState = fs.mkdtempSync(path.join(os.tmpdir(), "ga-zeroslot-"));

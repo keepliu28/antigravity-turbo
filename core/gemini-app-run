@@ -1828,6 +1828,91 @@ def lookup_session_binding(session_key: str, mount_dir: str, user_alias: str = "
     return exact_key, None
 
 
+def get_rollover_min_elapsed_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_ROLLOVER_MIN_ELAPSED_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.01, float(raw))
+        except ValueError:
+            pass
+    return 30.0
+
+
+def get_rollover_latency_ratio() -> float:
+    raw = os.environ.get("GEMINI_APP_ROLLOVER_LATENCY_RATIO", "").strip()
+    if raw:
+        try:
+            return max(1.2, float(raw))
+        except ValueError:
+            pass
+    return 2.0
+
+
+def extract_compact_result_summary(result_path: Path, max_chars: int = 220) -> str:
+    if not result_path or not result_path.is_file():
+        return ""
+    try:
+        raw = result_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    cleaned: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or s.strip("`*_ \t\r") == "DONE":
+            continue
+        cleaned.append(s)
+        if sum(len(x) for x in cleaned) >= max_chars:
+            break
+    joined = " / ".join(cleaned).strip()
+    return (joined[: max_chars - 1] + "…") if len(joined) > max_chars else joined
+
+
+def build_carryover_brief_text(original_brief: str, bentry: dict | None, rollover_reason: str, old_conv_id: str = "") -> str:
+    orig = str(original_brief or "")
+    marker = "【同项目前序窗口自动结转摘要】"
+    if marker in orig:
+        return orig
+    entry = bentry or {}
+    old_cid = old_conv_id or str(entry.get("conv_id") or "")
+    reason_txt = str(rollover_reason or entry.get("rollover_reason") or "单窗响应变慢或超时").strip()
+    recent = entry.get("recent_summaries") if isinstance(entry.get("recent_summaries"), list) else []
+    lines = [
+        f"> {marker}因「{reason_txt}」，已从前序任务窗 `{old_cid or 'prev'}` 自动转接至当前新窗口续跑（侧栏标题保持同名同步）。",
+    ]
+    if recent:
+        lines.append("> 最近前序任务摘要（供上下文无缝衔接，请勿重复已完成项）：")
+        for item in recent[-5:]:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("task_id") or "")
+            outc = str(item.get("outcome") or "done")
+            el = float(item.get("elapsed_sec") or 0.0)
+            summ = str(item.get("summary") or "（无正文摘要）").strip()
+            rpath = str(item.get("result_path") or "").strip()
+            path_note = f"（产物：{rpath}）" if rpath else ""
+            lines.append(f"> - [{tid} | {outc} | {el:.1f}s] {summ}{path_note}")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines) + orig
+
+
+def retire_rotated_conv_in_pool(pool: dict, old_conv_id: str) -> bool:
+    if not old_conv_id:
+        return False
+    convs = pool.get("conversations")
+    if not isinstance(convs, dict) or old_conv_id not in convs:
+        return False
+    entry = convs.get(old_conv_id)
+    if not isinstance(entry, dict):
+        return False
+    entry["owned_by_pool"] = False
+    entry["bound_session"] = ""
+    entry["status"] = "retired"
+    entry.setdefault("retired_at", time.time())
+    return True
+
+
 def upsert_session_binding(
     session_key: str,
     mount_dir: str,
@@ -1837,6 +1922,7 @@ def upsert_session_binding(
     desired_title: str = "",
     synced_title: str | None = None,
     inc_turn: bool = False,
+    rolled_over: bool = False,
 ) -> dict:
     data = load_session_bindings()
     bindings = data.setdefault("bindings", {})
@@ -1848,24 +1934,126 @@ def upsert_session_binding(
     if old_key and old_key != canon_key and old_key in bindings:
         del bindings[old_key]
     now = round(time.time(), 3)
-    entry = {
-        "session_key": str(session_key).strip(),
-        "conv_id": str(conv_id or prev.get("conv_id") or "").strip(),
-        "mount_dir": os.path.realpath(mount_dir) if mount_dir else str(prev.get("mount_dir") or ""),
-        "user_alias": eff_ua,
-        "desired_title": smart_truncate_conv_title(desired_title) if desired_title else str(prev.get("desired_title") or ""),
-        "synced_title": (
+    prev_cid = str(prev.get("conv_id") or "").strip()
+    new_cid = str(conv_id or prev_cid).strip()
+    conv_changed = bool(new_cid and prev_cid and new_cid != prev_cid)
+    prev_cids = [str(x) for x in (prev.get("previous_conv_ids") or []) if str(x).strip()]
+    if conv_changed and prev_cid not in prev_cids:
+        prev_cids = (prev_cids + [prev_cid])[-10:]
+    if conv_changed:
+        turns_val = 1 if inc_turn else 0
+        baseline_samples: list[float] = []
+        baseline_sec = 0.0
+        eff_synced = smart_truncate_conv_title(synced_title) if synced_title is not None else ""
+        rollover_needed = False
+        rollover_reason = ""
+    else:
+        turns_val = int(prev.get("turns") or 0) + (1 if inc_turn else 0)
+        baseline_samples = [float(x) for x in (prev.get("baseline_samples") or []) if isinstance(x, (int, float))]
+        baseline_sec = float(prev.get("baseline_elapsed_sec") or 0.0)
+        eff_synced = (
             smart_truncate_conv_title(synced_title)
             if synced_title is not None
             else str(prev.get("synced_title") or "")
-        ),
-        "turns": int(prev.get("turns") or 0) + (1 if inc_turn else 0),
+        )
+        rollover_needed = False if rolled_over else bool(prev.get("rollover_needed", False))
+        rollover_reason = "" if rolled_over else str(prev.get("rollover_reason") or "")
+
+    eff_desired = (
+        smart_truncate_conv_title(desired_title)
+        if desired_title
+        else str(prev.get("desired_title") or prev.get("synced_title") or "")
+    )
+    entry = {
+        "session_key": str(session_key).strip(),
+        "conv_id": new_cid,
+        "previous_conv_ids": prev_cids,
+        "mount_dir": os.path.realpath(mount_dir) if mount_dir else str(prev.get("mount_dir") or ""),
+        "user_alias": eff_ua,
+        "desired_title": eff_desired,
+        "synced_title": eff_synced,
+        "turns": turns_val,
+        "baseline_samples": baseline_samples,
+        "baseline_elapsed_sec": baseline_sec,
+        "last_elapsed_sec": float(prev.get("last_elapsed_sec") or 0.0),
+        "rollover_needed": rollover_needed,
+        "rollover_reason": rollover_reason,
+        "rollover_count": int(prev.get("rollover_count") or 0) + (1 if (conv_changed and rolled_over) else 0),
+        "recent_summaries": list(prev.get("recent_summaries") or [])[-5:],
         "created_ts": float(prev.get("created_ts") or now),
         "updated_ts": now,
     }
     bindings[canon_key] = entry
     save_session_bindings(data)
     return entry
+
+
+def record_session_turn_outcome(
+    session_key: str,
+    mount_dir: str,
+    user_alias: str,
+    *,
+    conv_id: str,
+    task_id: str,
+    outcome: str,
+    elapsed_sec: float,
+    result_path: Path | None = None,
+) -> dict | None:
+    sk = str(session_key or "").strip()
+    if not sk:
+        return None
+    with fair_lock("session-outcome", LOCK_PRIORITY_HIGH, wait_sec=5.0):
+        data = load_session_bindings()
+        bindings = data.setdefault("bindings", {})
+        old_key, prev = lookup_session_binding(sk, mount_dir, user_alias)
+        if not prev:
+            return None
+        eff_ua = str(user_alias or prev.get("user_alias") or "").strip()
+        mk = norm_path_key(mount_dir) if mount_dir else ""
+        canon_key = _binding_key(sk, mk, eff_ua)
+        if old_key and old_key != canon_key and old_key in bindings:
+            del bindings[old_key]
+        entry = dict(prev)
+        el = round(max(0.0, float(elapsed_sec or 0.0)), 2)
+        entry["last_elapsed_sec"] = el
+        entry["updated_ts"] = round(time.time(), 3)
+
+        summ = extract_compact_result_summary(result_path) if result_path else ""
+        if not summ:
+            summ = "任务已完成" if outcome == "done" else f"单窗异常中断({outcome})"
+        recent = [x for x in (entry.get("recent_summaries") or []) if isinstance(x, dict)]
+        recent.append({
+            "task_id": str(task_id or ""),
+            "conv_id": str(conv_id or entry.get("conv_id") or ""),
+            "outcome": str(outcome or ""),
+            "elapsed_sec": el,
+            "result_path": str(result_path) if result_path else "",
+            "summary": summ,
+        })
+        entry["recent_summaries"] = recent[-5:]
+
+        samples = [float(x) for x in (entry.get("baseline_samples") or []) if isinstance(x, (int, float)) and float(x) > 0]
+        baseline = round(sum(samples) / len(samples), 2) if samples else 0.0
+        min_el = get_rollover_min_elapsed_sec()
+        ratio = get_rollover_latency_ratio()
+
+        if outcome in ("timeout", "lost", "continue_exhausted"):
+            entry["rollover_needed"] = True
+            entry["rollover_reason"] = f"单窗响应超时({outcome}, {el:.1f}s)"
+        elif outcome == "done":
+            if baseline > 0 and el >= min_el and el >= baseline * ratio:
+                entry["rollover_needed"] = True
+                entry["rollover_reason"] = f"单窗耗时翻倍({el:.1f}s vs 基线{baseline:.1f}s)"
+            else:
+                if len(samples) < 3 and el > 0:
+                    samples.append(el)
+                    baseline = round(sum(samples) / len(samples), 2)
+                entry["baseline_samples"] = samples
+                entry["baseline_elapsed_sec"] = baseline
+
+        bindings[canon_key] = entry
+        save_session_bindings(data)
+        return entry
 
 
 def remove_session_binding_by_conv(conv_id: str, user_alias: str = "") -> int:
@@ -3407,14 +3595,48 @@ def cmd_run(args) -> int:
     if not conv_title and line_name:
         conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
 
+    original_brief_text = brief_dst.read_text(encoding="utf-8", errors="replace")
     bound_conv_id = ""
+    session_rolled_over = False
+    pending_rollover_reason = ""
+    pending_rollover_old_cid = ""
+    pending_rollover_snapshot: dict | None = None
     if session_key and not explicit_conv_id:
         _bkey, bentry = lookup_session_binding(session_key, mount_dir or str(project_dir), active_user_alias)
-        if bentry and bentry.get("conv_id"):
-            if int(bentry.get("turns") or 0) < get_max_session_turns():
-                bound_conv_id = str(bentry["conv_id"]).strip()
-            if not conv_title and bentry.get("desired_title"):
-                conv_title = smart_truncate_conv_title(str(bentry["desired_title"]), MAX_CONV_TITLE_CHARS)
+        if bentry:
+            inherited_title = str(bentry.get("desired_title") or bentry.get("synced_title") or "").strip()
+            if not conv_title and inherited_title:
+                conv_title = smart_truncate_conv_title(inherited_title, MAX_CONV_TITLE_CHARS)
+            prev_cid_init = str(bentry.get("conv_id") or "").strip()
+            prev_turns_init = int(bentry.get("turns") or 0)
+            if prev_cid_init:
+                if bentry.get("rollover_needed"):
+                    session_rolled_over = True
+                    pending_rollover_old_cid = prev_cid_init
+                    pending_rollover_reason = str(bentry.get("rollover_reason") or "单窗超时或耗时翻倍")
+                    pending_rollover_snapshot = dict(bentry)
+                elif prev_turns_init >= get_max_session_turns():
+                    session_rolled_over = True
+                    pending_rollover_old_cid = prev_cid_init
+                    pending_rollover_reason = f"单窗轮数达上限({prev_turns_init}轮)"
+                    pending_rollover_snapshot = dict(bentry)
+                else:
+                    bound_conv_id = prev_cid_init
+
+    if session_rolled_over and pending_rollover_snapshot is not None:
+        brief_dst.write_text(
+            build_carryover_brief_text(
+                original_brief_text,
+                pending_rollover_snapshot,
+                pending_rollover_reason,
+                old_conv_id=pending_rollover_old_cid,
+            ),
+            encoding="utf-8",
+        )
+        eprint(
+            f"[gemini-app-run] 会话 {session_key} 触发自动换窗结转（原因：{pending_rollover_reason}，旧窗={pending_rollover_old_cid}），"
+            f"已注入前序摘要并继续沿用同名标题「{conv_title}」。"
+        )
 
     target_conv_id = explicit_conv_id or bound_conv_id
     if mount_mode == "bridge":
@@ -3607,9 +3829,27 @@ def cmd_run(args) -> int:
                     else:
                         prev_turns_f = int(pentry.get("turns") or 0)
                         max_followup = get_max_session_turns() if session_key else get_max_followup_turns()
-                        if prev_turns_f >= max_followup:
+                        _bk_f, bentry_f = lookup_session_binding(session_key, mount_dir or str(project_dir), active_user_alias) if session_key else ("", None)
+                        if session_key and not explicit_conv_id and bentry_f and not conv_title:
+                            inh_t = str(bentry_f.get("desired_title") or bentry_f.get("synced_title") or "").strip()
+                            if inh_t:
+                                conv_title = smart_truncate_conv_title(inh_t, MAX_CONV_TITLE_CHARS)
+                        if session_key and not explicit_conv_id and bentry_f and bentry_f.get("rollover_needed"):
+                            retire_rotated_conv_in_pool(pool, target_conv_id)
+                            save_pool(pool)
+                            session_rolled_over = True
+                            pending_rollover_old_cid = target_conv_id
+                            pending_rollover_reason = str(bentry_f.get("rollover_reason") or "单窗超时或耗时翻倍")
+                            pending_rollover_snapshot = dict(bentry_f)
+                            recreate_bound_session = True
+                        elif prev_turns_f >= max_followup:
                             if session_key and not explicit_conv_id:
-                                remove_session_binding_by_conv(target_conv_id, active_user_alias)
+                                retire_rotated_conv_in_pool(pool, target_conv_id)
+                                save_pool(pool)
+                                session_rolled_over = True
+                                pending_rollover_old_cid = target_conv_id
+                                pending_rollover_reason = f"单窗轮数达上限({prev_turns_f}轮)"
+                                pending_rollover_snapshot = dict(bentry_f or {})
                                 recreate_bound_session = True
                             else:
                                 code = EXIT_CODE_CONV_UNHEALTHY
@@ -3719,6 +3959,23 @@ def cmd_run(args) -> int:
                                 elif session_key and not explicit_conv_id and c_resp.get("conv_found") is False:
                                     remove_session_binding_by_conv(target_conv_id, active_user_alias)
                                     recreate_bound_session = True
+                                elif (
+                                    session_key
+                                    and not explicit_conv_id
+                                    and not c_resp.get("screen_locked")
+                                    and not c_resp.get("needs_attention")
+                                    and not c_resp.get("in_progress")
+                                ):
+                                    # 单窗追问派发超时或卡死无响应：立即带摘要换新窗并继承同名标题
+                                    retire_rotated_conv_in_pool(pool, target_conv_id)
+                                    save_pool(pool)
+                                    session_rolled_over = True
+                                    pending_rollover_old_cid = target_conv_id
+                                    pending_rollover_reason = (
+                                        "单窗追问派发超时" if c_resp.get("timeout") else "单窗追问无响应"
+                                    )
+                                    pending_rollover_snapshot = dict(bentry_f or {})
+                                    recreate_bound_session = True
                                 else:
                                     if c_resp.get("timeout"):
                                         code = 13
@@ -3735,6 +3992,20 @@ def cmd_run(args) -> int:
                                     resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
                                     break
                 if recreate_bound_session:
+                    if session_rolled_over and pending_rollover_snapshot is not None:
+                        brief_dst.write_text(
+                            build_carryover_brief_text(
+                                original_brief_text,
+                                pending_rollover_snapshot,
+                                pending_rollover_reason,
+                                old_conv_id=pending_rollover_old_cid,
+                            ),
+                            encoding="utf-8",
+                        )
+                        eprint(
+                            f"[gemini-app-run] 会话 {session_key} 触发自动换窗结转（原因：{pending_rollover_reason}，旧窗={pending_rollover_old_cid}），"
+                            f"已注入前序摘要并继续沿用同名标题「{conv_title}」。"
+                        )
                     target_conv_id = ""
                     force_new_conv = True
                     switched_to_fresh = True
@@ -3836,9 +4107,14 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
-                if session_key and not explicit_conv_id:
+                if session_key and not explicit_conv_id and not session_rolled_over:
                     _bk_now, bentry_now = lookup_session_binding(session_key, mount_dir or str(project_dir), active_user_alias)
-                    if bentry_now and bentry_now.get("conv_id") and int(bentry_now.get("turns") or 0) < get_max_session_turns():
+                    if (
+                        bentry_now
+                        and bentry_now.get("conv_id")
+                        and not bentry_now.get("rollover_needed")
+                        and int(bentry_now.get("turns") or 0) < get_max_session_turns()
+                    ):
                         # TOCTOU 防护：等待锁期间同反重力窗口的首单已完成建窗绑定，立即转入同窗追问队列，绝不双建窗口！
                         target_conv_id = str(bentry_now["conv_id"]).strip()
                         prompt = (
@@ -3932,6 +4208,9 @@ def cmd_run(args) -> int:
                             save_pool(pool)
                             leased_conv_id = cid
                             if session_key:
+                                if session_rolled_over and pending_rollover_old_cid and pending_rollover_old_cid != cid:
+                                    if retire_rotated_conv_in_pool(pool, pending_rollover_old_cid):
+                                        save_pool(pool)
                                 upsert_session_binding(
                                     session_key,
                                     actual_mount_now,
@@ -3939,6 +4218,7 @@ def cmd_run(args) -> int:
                                     cid,
                                     desired_title=conv_title,
                                     inc_turn=True,
+                                    rolled_over=session_rolled_over,
                                 )
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
@@ -4673,6 +4953,17 @@ def cmd_run(args) -> int:
             wait_for_path_event(task_dir, result_path, timeout_sec=sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+        if session_key and leased_conv_id and lease_last_outcome in ("done", "timeout", "lost", "continue_exhausted"):
+            record_session_turn_outcome(
+                session_key,
+                actual_mount,
+                active_user_alias,
+                conv_id=active_conv_id or leased_conv_id,
+                task_id=task_id,
+                outcome=lease_last_outcome,
+                elapsed_sec=max(0.0, time.time() - started_ts),
+                result_path=result_path,
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:

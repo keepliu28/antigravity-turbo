@@ -1,0 +1,14 @@
+{
+  "id": "session-first-turn-toctou-race",
+  "name": "session-first-turn-toctou-race",
+  "invariant": "同反重力窗口首轮并发双单时必须复用首个新建会话不得双开窗口",
+  "payload": {
+    "session_key": "agy:win-A",
+    "concurrent_jobs": 2,
+    "gap_ms": 120
+  },
+  "status": "locked",
+  "lockedTest": "tests/run_all.sh",
+  "createdAt": "2026-12-21T04:38:32.932Z",
+  "lockedAt": "2026-12-21T04:40:37.602Z"
+}

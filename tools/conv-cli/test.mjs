@@ -20,6 +20,7 @@ import {
   resolveStatus,
   saveLang,
   splitStages,
+  syncGeminiSessionTitleBestEffort,
 } from "./conv-cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -198,6 +199,47 @@ try {
     // Turn 6: explicit --replace resets title cleanly
     await runCli("set", "self", "done", "--replace", "重置单主题");
     assert.equal(state["conv-1"].annotations.title, "✅ 重置单主题");
+
+    // Turn 7: real-time Gemini bound session title mirroring updates session_bindings.json & agy_active_session.json
+    const gaState = fs.mkdtempSync(path.join(os.tmpdir(), "conv-cli-ga-sync-"));
+    try {
+      fs.writeFileSync(
+        path.join(gaState, "agy_active_session.json"),
+        JSON.stringify({ conv_id: "conv-1", title: "旧标题", cwd: "/mock/ws" }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(gaState, "session_bindings.json"),
+        JSON.stringify({
+          bindings: {
+            "agy:conv-1::/mock/ws::u1": {
+              session_key: "agy:conv-1",
+              conv_id: "sidebar.conversation.c_demo1",
+              mount_dir: "/mock/ws",
+              user_alias: "u1",
+              desired_title: "🔄 旧标题",
+              synced_title: "🔄 旧标题",
+              turns: 1,
+            },
+          },
+        }),
+        "utf8",
+      );
+      const synced = syncGeminiSessionTitleBestEffort("conv-1", "✅ 双核架构 | 实时同步", {
+        stateDir: gaState,
+        spawnSyncWorker: false,
+      });
+      assert.equal(synced, true);
+      // conv-cli must NOT locklessly mutate session_bindings.json directly (avoid clobbering concurrent conv_id bind)
+      const untouchedBind = JSON.parse(fs.readFileSync(path.join(gaState, "session_bindings.json"), "utf8"));
+      assert.equal(untouchedBind.bindings["agy:conv-1::/mock/ws::u1"].conv_id, "sidebar.conversation.c_demo1");
+      const perSession = JSON.parse(fs.readFileSync(path.join(gaState, "agy_sessions", "conv-1.json"), "utf8"));
+      assert.equal(perSession.title, "✅ 双核架构 | 实时同步");
+      const updatedBeacon = JSON.parse(fs.readFileSync(path.join(gaState, "agy_active_session.json"), "utf8"));
+      assert.equal(updatedBeacon.title, "✅ 双核架构 | 实时同步");
+    } finally {
+      fs.rmSync(gaState, { recursive: true, force: true });
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

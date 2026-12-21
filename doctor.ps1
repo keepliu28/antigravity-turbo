@@ -250,11 +250,7 @@ report = {
     "next_auto_action": (
         "请先完成 manual_steps_needed 中的步骤，再运行 ag-turbo doctor 复检。"
         if manual_steps
-        else (
-            "运行 ag-turbo pool 4 --dir <你的顶层代码目录> 预热并发槽位，然后完全退出并重启 Antigravity 即可全自动生效。"
-            if pool_slots < 1
-            else "全部就绪！重启 Antigravity（若刚安装）即可体验免 /ga 双核自动调度与双语左侧看板。"
-        )
+        else "全部就绪！已启用 1:1 按需会话绑定（零预热空窗），重启 Antigravity（若刚安装）即可体验免 /ga 双核自动调度与双语左侧看板。"
     ),
     "note": check_msg,
 }
@@ -274,7 +270,7 @@ print(f"{mark(c['gemini_app_installed'])} Gemini 桌面端已安装 | {mark(c['g
 mode_desc = "原生本地关联目录 (W1-Local)" if c["backend_mode"] == "native_folder" else "Windows 原生 UIA 桥接 (W1-Bridge · 无需等待本地目录灰度)"
 print(f"{mark(True)} 驱动后端模式: {mode_desc}")
 print(f"{mark(len(c['connected_folders']) > 0 or c['backend_mode'] == 'uia_bridge')} 已登记目录: {c['connected_folders'] or '未登记（可用 ag-turbo pool 4 --dir <目录> 自动登记）'}")
-print(f"{mark(c['pool_slots'] > 0)} 后台并发槽位: {c['pool_slots']} 槽")
+print(f"[OK] 会话模式: 1:1 按需绑定与实时标题同步（零预热空窗，当前池记录 {c['pool_slots']} 条）")
 print(f"{mark(c['mcp_configured'])} 异步双核 MCP | {mark(c['router_plugin_installed'])} 自动分诊插件 | {mark(c['watchdog_stop_hook'])} Watchdog 漏跑监测 | {mark(c['mount_files_under_100k'])} 挂载缓存<100k | {mark(c['anti_recursion_clean'])} 防套娃隔离")
 
 if manual_steps:

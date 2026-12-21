@@ -67,6 +67,8 @@ LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
 POOL_FILE = STATE_DIR / "conv_pool.json"
+SESSION_BINDINGS_FILE = STATE_DIR / "session_bindings.json"
+CONNECTED_MOUNTS_FILE = STATE_DIR / "connected_mounts.json"
 
 
 def _default_parent_roots() -> list[str]:
@@ -136,8 +138,8 @@ STOP_HELPER_TIMEOUT_SEC = 6
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
 # 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
 RESERVE_SECONDS = 2 * 60 * 60
-# 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
-MAX_CONV_TITLE_CHARS = 28
+# 依据: 对齐反重力左侧分段标题（如 🔄 任务A | 任务B | 当前段），总长放宽至 72 字并支持保尾智能折叠
+MAX_CONV_TITLE_CHARS = 72
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
 RENAME_HELPER_TIMEOUT_SEC = 10.0
 # 侧栏编号取运行目录名生成的 4 位短号
@@ -179,10 +181,11 @@ MIN_IDLE_CONVS_PER_MOUNT = 1
 # 依据: 独立新任务严格 1 轮即退休（彻底消除跨项目上下文污染、算力二次方浪费与 DOM 膨胀）
 MAX_TURNS_PER_CONV = 1
 MIN_TURNS_PER_CONV = 1
-# 依据: 显式 followup 追问同一任务允许最多 4 轮，超过则提示开新任务
-MAX_FOLLOWUP_TURNS = 4
-# 依据: 后台空闲时自动维护的干净 0 轮白纸槽目标数
-TARGET_FRESH_SLOTS_PER_MOUNT = 3
+# 依据: 显式 followup 追问同一任务默认上限提升至 50 轮，满足 1:1 持续会话绑定长周期复用
+MAX_FOLLOWUP_TURNS = 50
+MAX_SESSION_TURNS = 50
+# 依据: 默认采用零预热按需建窗 + 1:1 会话绑定，不再在后台空闲时偷偷预建空壳白纸槽（设为 0）
+TARGET_FRESH_SLOTS_PER_MOUNT = 0
 # 依据: 退役会话最多保留最近 5 条供历史留底与短期追问，超过 5 条自动删掉最老的一条
 MAX_RETIRED_HISTORY = 5
 # 依据: 仅在用户键鼠空闲 >=15s 时后台静默补货/删老退役会话，绝不打断正在操作的桌面
@@ -455,10 +458,20 @@ def get_target_fresh_slots_per_mount() -> int:
     raw = os.environ.get("GEMINI_APP_RUN_TARGET_FRESH_SLOTS", "").strip()
     if raw:
         try:
-            return max(1, min(6, int(raw)))
+            return max(0, min(6, int(raw)))
         except ValueError:
             pass
     return TARGET_FRESH_SLOTS_PER_MOUNT
+
+
+def get_max_session_turns() -> int:
+    raw = os.environ.get("GEMINI_APP_MAX_SESSION_TURNS", "").strip()
+    if raw:
+        try:
+            return max(2, int(raw))
+        except ValueError:
+            pass
+    return MAX_SESSION_TURNS
 
 
 def get_max_retired_history() -> int:
@@ -1388,7 +1401,7 @@ def build_bridge_prompt(project_dir: Path, brief_path: Path, task_id: str, *, is
     )
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_prompt(project_dir: Path, mount_dir: str, task_id: str, title_hint: str = "") -> str:
     """根据实际挂载根目录生成给 Gemini 的开场词。
 
     - 若挂载根目录就是 project_dir，保持原有短格式开头，并补充挂载路径与分批落盘指令；
@@ -1398,16 +1411,18 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
     rel_dir = _rel_or_abs(proj_canon, mount_canon)
+    clean_hint = " ".join(str(title_hint or "").split()).strip()[:60]
+    prefix = f"【任务：{clean_hint}】" if clean_hint else ""
     if not rel_dir:
         return (
-            f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
+            f"{prefix}读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
-        f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
+        f"{prefix}项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
@@ -1431,20 +1446,22 @@ def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
     )
 
 
-def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, title_hint: str = "") -> str:
     """生成同一对话追问的提示词（保留本对话上下文，结果写入新任务目录的 result.md）。"""
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
     rel_dir = _rel_or_abs(proj_canon, mount_canon)
+    clean_hint = " ".join(str(title_hint or "").split()).strip()[:60]
+    tag = f"【追问·{clean_hint}】" if clean_hint else "【追问】"
     if not rel_dir:
         return (
-            f"【追问】沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
+            f"{tag}沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"把本次追问的结果分批写进新的 .gemini-task/{task_id}/result.md，"
             f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
         )
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
-        f"【追问】沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
+        f"{tag}沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，把本次追问的结果分批写进新的 {rel_task}/result.md，"
         f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
     )
@@ -1691,10 +1708,36 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     return f"{clean_line}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
+def smart_truncate_conv_title(raw_title: str, max_chars: int = MAX_CONV_TITLE_CHARS) -> str:
+    """智能保尾裁剪标题：当多阶段标题（如 🔄 任务A | 任务B | 当前段）超长时，优先完整保留状态图标、首段与最新阶段。"""
+    clean = " ".join(str(raw_title or "").split()).strip()
+    if not clean or len(clean) <= max_chars:
+        return clean
+    icon_prefix = ""
+    body = clean
+    for icon in ("🔄", "✅", "❔", "⏸️", "❌", "🧪"):
+        if clean.startswith(icon):
+            icon_prefix = icon + " "
+            body = clean[len(icon):].strip()
+            break
+    parts = [p.strip() for p in re.split(r"\s*\|\s*", body) if p.strip() and p.strip() not in ("…", "...")]
+    if len(parts) >= 2:
+        first = parts[0][:14]
+        for tail_count in range(min(3, len(parts) - 1), 0, -1):
+            tail = " | ".join(parts[-tail_count:])
+            cand = f"{icon_prefix}{first} | … | {tail}"
+            if len(cand) <= max_chars:
+                return cand
+        tail_last = parts[-1]
+        avail = max(4, max_chars - len(icon_prefix) - len(first) - len(" | … | "))
+        return f"{icon_prefix}{first} | … | {tail_last[-avail:]}"[:max_chars]
+    return clean[:max_chars]
+
+
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
     """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
     cid = (conv_id or "").strip()
-    title = (conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
+    title = smart_truncate_conv_title(conv_title, MAX_CONV_TITLE_CHARS)
     if not cid or not title:
         return False, ""
     r_code, r_resp = run_helper_json(
@@ -1706,6 +1749,144 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     err = str(r_resp.get("error") or r_resp.get("message") or f"exit {r_code}")
     eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
     return False, err
+
+
+def record_connected_mounts(folders: list[str] | None) -> None:
+    if not folders:
+        return
+    clean = [str(f).strip() for f in folders if str(f).strip()]
+    if not clean:
+        return
+    try:
+        ensure_state_dirs()
+        cm_file = STATE_DIR / "connected_mounts.json"
+        payload = {"mounts": clean, "updated_ts": round(time.time(), 3)}
+        tmp = cm_file.with_name(f".connected_mounts.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(cm_file)
+    except OSError:
+        pass
+
+
+def _binding_key(session_key: str, mount_dir: str, user_alias: str = "") -> str:
+    sk = str(session_key or "").strip()
+    mk = norm_path_key(mount_dir) if mount_dir else ""
+    ua = str(user_alias or "").strip()
+    return f"{sk}::{mk}::{ua}"
+
+
+def load_session_bindings() -> dict:
+    p = STATE_DIR / "session_bindings.json"
+    if not p.is_file():
+        return {"bindings": {}}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("bindings"), dict):
+            return data
+    except Exception:
+        pass
+    return {"bindings": {}}
+
+
+def save_session_bindings(data: dict) -> None:
+    ensure_state_dirs()
+    p = STATE_DIR / "session_bindings.json"
+    tmp = p.with_name(f".session_bindings.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def lookup_session_binding(session_key: str, mount_dir: str, user_alias: str = "") -> tuple[str, dict | None]:
+    sk = str(session_key or "").strip()
+    if not sk:
+        return "", None
+    mk = norm_path_key(mount_dir) if mount_dir else ""
+    ua = str(user_alias or "").strip()
+    data = load_session_bindings()
+    bindings = data.get("bindings") or {}
+    exact_key = _binding_key(sk, mk, ua)
+    if exact_key in bindings and isinstance(bindings[exact_key], dict):
+        eb = bindings[exact_key]
+        ea0 = str(eb.get("user_alias") or "").strip()
+        if not ua or not ea0 or ea0 == ua:
+            return exact_key, eb
+    if ua:
+        fallback_key = _binding_key(sk, mk, "")
+        if fallback_key in bindings and isinstance(bindings[fallback_key], dict):
+            fb = bindings[fallback_key]
+            if not str(fb.get("user_alias") or "").strip():
+                return fallback_key, fb
+    for k, entry in bindings.items():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("session_key") or "") != sk:
+            continue
+        em = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+        ea = str(entry.get("user_alias") or "").strip()
+        if em == mk and ((ua and (ea == ua or not ea)) or (not ua and not ea)):
+            return k, entry
+    return exact_key, None
+
+
+def upsert_session_binding(
+    session_key: str,
+    mount_dir: str,
+    user_alias: str,
+    conv_id: str,
+    *,
+    desired_title: str = "",
+    synced_title: str | None = None,
+    inc_turn: bool = False,
+) -> dict:
+    data = load_session_bindings()
+    bindings = data.setdefault("bindings", {})
+    old_key, prev = lookup_session_binding(session_key, mount_dir, user_alias)
+    prev = prev or {}
+    eff_ua = str(user_alias or prev.get("user_alias") or "").strip()
+    mk = norm_path_key(mount_dir) if mount_dir else ""
+    canon_key = _binding_key(session_key, mk, eff_ua)
+    if old_key and old_key != canon_key and old_key in bindings:
+        del bindings[old_key]
+    now = round(time.time(), 3)
+    entry = {
+        "session_key": str(session_key).strip(),
+        "conv_id": str(conv_id or prev.get("conv_id") or "").strip(),
+        "mount_dir": os.path.realpath(mount_dir) if mount_dir else str(prev.get("mount_dir") or ""),
+        "user_alias": eff_ua,
+        "desired_title": smart_truncate_conv_title(desired_title) if desired_title else str(prev.get("desired_title") or ""),
+        "synced_title": (
+            smart_truncate_conv_title(synced_title)
+            if synced_title is not None
+            else str(prev.get("synced_title") or "")
+        ),
+        "turns": int(prev.get("turns") or 0) + (1 if inc_turn else 0),
+        "created_ts": float(prev.get("created_ts") or now),
+        "updated_ts": now,
+    }
+    bindings[canon_key] = entry
+    save_session_bindings(data)
+    return entry
+
+
+def remove_session_binding_by_conv(conv_id: str, user_alias: str = "") -> int:
+    if not conv_id:
+        return 0
+    ua = str(user_alias or "").strip()
+    data = load_session_bindings()
+    bindings = data.get("bindings") or {}
+    removed = 0
+    for k in [
+        k
+        for k, v in bindings.items()
+        if isinstance(v, dict)
+        and v.get("conv_id") == conv_id
+        and (not ua or not str(v.get("user_alias") or "").strip() or str(v.get("user_alias") or "").strip() == ua)
+    ]:
+        del bindings[k]
+        removed += 1
+    if removed > 0:
+        save_session_bindings(data)
+    return removed
 
 
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
@@ -1720,6 +1901,8 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
     by_mount: dict[str, list[tuple[int, int, float, str]]] = {}
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict):
+            continue
+        if entry.get("owned_by_pool") is False or entry.get("bound_session"):
             continue
         status = str(entry.get("status") or "idle")
         if status == "retired":
@@ -1812,7 +1995,8 @@ def reap_dead_pool_leases(pool: dict) -> bool:
             bpid = int(entry.get("busy_pid") or 0)
             if not pid_alive(bpid):
                 turns_val = int(entry.get("turns") or 0)
-                if turns_val >= max_turns:
+                is_bound = bool(entry.get("bound_session")) or (entry.get("owned_by_pool") is False)
+                if (not is_bound) and turns_val >= max_turns:
                     entry["status"] = "retired"
                     entry.setdefault("retired_at", now)
                 else:
@@ -1861,6 +2045,9 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
+            continue
+        if entry.get("owned_by_pool") is False or entry.get("bound_session"):
+            excluded.append(cid)
             continue
         entry_alias = str(entry.get("user_alias") or "").strip()
         if active_user_alias and entry_alias and entry_alias != active_user_alias:
@@ -1955,6 +2142,7 @@ def release_pool_lease(
     if not conv_id:
         return
     ensure_state_dirs()
+    pending_sync_title = ""
     try:
         with fair_lock("release-lease", LOCK_PRIORITY_HIGH):
             pool = load_pool()
@@ -1962,12 +2150,17 @@ def release_pool_lease(
             if isinstance(entry, dict) and int(entry.get("busy_pid") or 0) == owner_pid:
                 now = time.time()
                 turns_val = int(entry.get("turns") or 0)
-                if turns_val >= get_max_turns_per_conv():
+                is_bound = bool(entry.get("bound_session")) or (entry.get("owned_by_pool") is False)
+                if is_bound:
+                    entry["status"] = "idle"
+                    entry["owned_by_pool"] = False
+                elif turns_val >= get_max_turns_per_conv():
                     entry["status"] = "retired"
                     entry["retired_at"] = now
+                    entry["owned_by_pool"] = True
                 else:
                     entry["status"] = "idle"
-                entry["owned_by_pool"] = True
+                    entry["owned_by_pool"] = True
                 entry["busy_pid"] = 0
                 entry["task_id"] = ""
                 entry["last_used_ts"] = now
@@ -1979,6 +2172,42 @@ def release_pool_lease(
                     reserve_sec = get_reserve_sec()
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
                 save_pool(pool)
+                if is_bound:
+                    bdata = load_session_bindings()
+                    for bentry in (bdata.get("bindings") or {}).values():
+                        if isinstance(bentry, dict) and bentry.get("conv_id") == conv_id:
+                            sk_cur = str(bentry.get("session_key") or "")
+                            if sk_cur.startswith("agy:"):
+                                safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", sk_cur[4:])
+                                sf = STATE_DIR / "agy_sessions" / f"{safe_id}.json"
+                                if sf.is_file():
+                                    try:
+                                        sb = json.loads(sf.read_text(encoding="utf-8"))
+                                        stitle = smart_truncate_conv_title(str(sb.get("title") or ""))
+                                        if stitle and stitle != bentry.get("desired_title"):
+                                            bentry["desired_title"] = stitle
+                                            save_session_bindings(bdata)
+                                    except Exception:
+                                        pass
+                            want = str(bentry.get("desired_title") or "").strip()
+                            got = str(bentry.get("synced_title") or "").strip()
+                            if want and want != got:
+                                pending_sync_title = want
+                            break
+        if pending_sync_title:
+            with fair_lock("release-sync-title", LOCK_PRIORITY_LOW, wait_sec=5.0) as locked_r:
+                if locked_r:
+                    rok, _ = rename_conversation_best_effort(conv_id, pending_sync_title)
+                    if rok:
+                        bdata = load_session_bindings()
+                        changed_b = False
+                        for bentry in (bdata.get("bindings") or {}).values():
+                            if isinstance(bentry, dict) and bentry.get("conv_id") == conv_id:
+                                bentry["synced_title"] = smart_truncate_conv_title(pending_sync_title)
+                                bentry["updated_ts"] = round(time.time(), 3)
+                                changed_b = True
+                        if changed_b:
+                            save_session_bindings(bdata)
     except OSError:
         pass
 
@@ -2689,39 +2918,49 @@ def cmd_maintain_pool(args) -> int:
             else:
                 errors.append(f"delete {cid}: {d_resp.get('error', d_code)}")
 
-    # Step 2: Fresh-3 Idle Refill (keep 3 clean 0-turn blank sheets pre-warmed per active mount)
-    pool = load_pool()
-    mounts = _discover_active_mounts(pool, preferred_dir=getattr(args, "dir", "") or "")
-    for mnt in mounts:
-        if len(created_ids) >= max_refill:
-            break
-        mnt_key = norm_path_key(mnt)
-        fresh_cnt = 0
-        for entry in (pool.get("conversations") or {}).values():
-            if not isinstance(entry, dict):
-                continue
-            em = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-            st = str(entry.get("status") or "idle")
-            tv = int(entry.get("turns") or 0)
-            if em == mnt_key and st == "idle" and tv < max_turns:
-                fresh_cnt += 1
-        while fresh_cnt < target_fresh and len(created_ids) < max_refill:
-            if not force:
-                cur_idle, cur_locked = _query_user_idle_sec()
-                if cur_locked or (cur_idle is not None and cur_idle < min_idle):
-                    break
-            with fair_lock("maintain-refill", LOCK_PRIORITY_LOW, wait_sec=0.0) as locked:
-                if not locked:
-                    break
-                p_code, p_data = run_helper_json(["prepare-pool-slot", "--dir", mnt], timeout_sec=30.0)
-                if p_code == 0 and p_data.get("ok"):
-                    new_cid = str(p_data.get("conv_id") or "")
-                    if new_cid:
+    # Step 2: Optional Idle Refill (disabled by default: target_fresh == 0)
+    if target_fresh > 0 and max_refill > 0:
+        pool = load_pool()
+        snap_code, snap_data = run_helper_json(["check"], timeout_sec=5.0)
+        active_alias = str(snap_data.get("active_user_alias") or "").strip() if snap_code == 0 else ""
+        mounts = _discover_active_mounts(pool, preferred_dir=getattr(args, "dir", "") or "")
+        for mnt in mounts:
+            if len(created_ids) >= max_refill:
+                break
+            mnt_key = norm_path_key(mnt)
+            fresh_cnt = 0
+            for entry in (pool.get("conversations") or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("owned_by_pool") is False or entry.get("bound_session"):
+                    continue
+                ea = str(entry.get("user_alias") or "").strip()
+                if active_alias and ea and ea != active_alias:
+                    continue
+                em = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+                st = str(entry.get("status") or "idle")
+                tv = int(entry.get("turns") or 0)
+                if em == mnt_key and st == "idle" and tv < max_turns:
+                    fresh_cnt += 1
+            while fresh_cnt < target_fresh and len(created_ids) < max_refill:
+                if not force:
+                    cur_idle, cur_locked = _query_user_idle_sec()
+                    if cur_locked or (cur_idle is not None and cur_idle < min_idle):
+                        break
+                with fair_lock("maintain-refill", LOCK_PRIORITY_LOW, wait_sec=0.0) as locked:
+                    if not locked:
+                        break
+                    p_code, p_data = run_helper_json(["prepare-pool-slot", "--dir", mnt], timeout_sec=30.0)
+                    if p_code == 0 and p_data.get("ok"):
+                        new_cid = str(p_data.get("conv_id") or "").strip()
+                        if not new_cid:
+                            errors.append(f"refill {mnt}: empty conv_id returned, aborting refill loop")
+                            break
                         p_now = load_pool()
                         reap_dead_pool_leases(p_now)
                         p_now.setdefault("conversations", {})[new_cid] = {
                             "mount_dir": os.path.realpath(str(p_data.get("mount_dir") or mnt)),
-                            "user_alias": str(p_data.get("active_user_alias") or ""),
+                            "user_alias": str(p_data.get("active_user_alias") or active_alias or ""),
                             "status": "idle",
                             "owned_by_pool": True,
                             "busy_pid": 0,
@@ -2732,9 +2971,9 @@ def cmd_maintain_pool(args) -> int:
                         save_pool(p_now)
                         created_ids.append(new_cid)
                         fresh_cnt += 1
-                else:
-                    errors.append(f"refill {mnt}: {p_data.get('error', p_code)}")
-                    break
+                    else:
+                        errors.append(f"refill {mnt}: {p_data.get('error', p_code)}")
+                        break
 
     out = {
         "ok": True,
@@ -2761,8 +3000,292 @@ def cmd_delete_conv(args) -> int:
             if args.conv_id in (pool.get("conversations") or {}):
                 del pool["conversations"][args.conv_id]
                 save_pool(pool)
+            remove_session_binding_by_conv(args.conv_id)
     print(json.dumps(d_resp, ensure_ascii=False))
     return 0 if (d_code == 0 and d_resp.get("ok")) else (d_code or 14)
+
+
+JUNK_SIDEBAR_TITLE_PATTERNS = (
+    "初始化后台会话槽位",
+    "初始化后台复用会话",
+    "初始化后台复用槽位",
+    "后台复用会话初始化",
+    "后台复用会话槽位初始化",
+    "后台会话槽位初始化",
+    "并发槽位预热",
+    "槽位预热确认",
+    "系统运行状态检测",
+    "快速系统冒烟测试",
+    "连通性验证",
+    "连通性测试",
+    "[gapp-pool]",
+    "ag-turbo-smoke",
+    "🧪 ag-turbo 冒烟自检",
+)
+
+
+def is_junk_sidebar_title(desc: str) -> bool:
+    s = str(desc or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    return any(pat.lower() in low for pat in JUNK_SIDEBAR_TITLE_PATTERNS)
+
+
+def collect_historical_task_labels_by_conv(state_dir: Path | None = None) -> dict[str, list[str]]:
+    st = state_dir or STATE_DIR
+    tasks_dir = st / "tasks"
+    async_dir = st / "async_jobs"
+    meta_by_brief: dict[str, str] = {}
+    if async_dir.is_dir():
+        for mp in async_dir.glob("*.meta.json"):
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                bp = str(m.get("brief_path") or "").strip()
+                lbl = str(m.get("label") or "").strip()
+                if bp and lbl and lbl.lower() != "smoke":
+                    meta_by_brief[bp] = lbl
+                    meta_by_brief[bp.replace("/tmp/", "/private/tmp/")] = lbl
+                    try:
+                        meta_by_brief[os.path.realpath(bp)] = lbl
+                    except OSError:
+                        pass
+            except Exception:
+                continue
+    out: dict[str, list[str]] = {}
+    if tasks_dir.is_dir():
+        for tp in sorted(tasks_dir.glob("*.json")):
+            try:
+                d = json.loads(tp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            cid = str(d.get("conv_id") or "").strip()
+            if not cid:
+                continue
+            bsrc = str(d.get("brief_src") or "").strip()
+            if ".ag-turbo-smoke-" in bsrc:
+                continue
+            lbl = meta_by_brief.get(bsrc) or str(d.get("conv_title") or "").strip()
+            if not lbl:
+                dir_p = str(d.get("dir") or "").strip()
+                lbl = Path(dir_p).name if dir_p else "历史任务"
+            lst = out.setdefault(cid, [])
+            if lbl and lbl not in lst:
+                lst.append(lbl)
+    magpie_jobs = st / "magpie_jobs.json"
+    if magpie_jobs.is_file():
+        try:
+            mj = json.loads(magpie_jobs.read_text(encoding="utf-8")) or {}
+            for j in mj.values():
+                if not isinstance(j, dict):
+                    continue
+                cid = str(j.get("conv_id") or "").strip()
+                lbl = str(j.get("label") or "").strip()
+                if cid and lbl and lbl not in ("smoke", "smoke-live"):
+                    lst = out.setdefault(cid, [])
+                    if lbl not in lst:
+                        lst.append(lbl)
+        except Exception:
+            pass
+    return out
+
+
+def cmd_sync_session_title(args) -> int:
+    ensure_state_dirs()
+    sk = str(getattr(args, "session_key", "") or "").strip()
+    raw_title = str(getattr(args, "title", None) or getattr(args, "conv_title", None) or "").strip()
+    if not sk or not raw_title:
+        eprint("错误：sync-session-title 需要 --session-key 和 --title")
+        return 2
+    clean_title = smart_truncate_conv_title(raw_title, MAX_CONV_TITLE_CHARS)
+    synced: list[str] = []
+    skipped: list[str] = []
+    with fair_lock("sync-session-title", LOCK_PRIORITY_LOW, wait_sec=15.0) as locked:
+        if not locked:
+            res = {"ok": True, "session_key": sk, "title": clean_title, "synced": [], "deferred": ["lock_busy"]}
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        bdata = load_session_bindings()
+        targets: list[str] = []
+        changed = False
+        for bentry in (bdata.get("bindings") or {}).values():
+            if not isinstance(bentry, dict):
+                continue
+            if str(bentry.get("session_key") or "") == sk:
+                if bentry.get("desired_title") != clean_title:
+                    bentry["desired_title"] = clean_title
+                    bentry["updated_ts"] = round(time.time(), 3)
+                    changed = True
+                cid = str(bentry.get("conv_id") or "").strip()
+                if cid and str(bentry.get("synced_title") or "") != clean_title:
+                    targets.append(cid)
+        if changed:
+            save_session_bindings(bdata)
+        for cid in targets:
+            ok, _err = rename_conversation_best_effort(cid, clean_title)
+            if ok:
+                synced.append(cid)
+                bnow = load_session_bindings()
+                for bentry in (bnow.get("bindings") or {}).values():
+                    if isinstance(bentry, dict) and bentry.get("conv_id") == cid:
+                        bentry["synced_title"] = clean_title
+                        bentry["updated_ts"] = round(time.time(), 3)
+                save_session_bindings(bnow)
+            else:
+                skipped.append(cid)
+    res = {"ok": True, "session_key": sk, "title": clean_title, "synced": synced, "deferred": skipped}
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_clean_junk(args) -> int:
+    ensure_state_dirs()
+    dry_run = bool(getattr(args, "dry_run", False))
+    repair_titles = bool(getattr(args, "repair_titles", False))
+    snap_code, snap = run_helper_json(["list-sidebar", "--all-scroll"], timeout_sec=25.0)
+    if snap_code != 0 or not snap.get("ok"):
+        out = {"ok": False, "code": snap_code, "error": snap.get("error") or "无法读取 Gemini 侧边栏"}
+        print(json.dumps(out, ensure_ascii=False))
+        return snap_code or 11
+    record_connected_mounts(snap.get("connected_folders"))
+    items = snap.get("sidebar_items") or []
+    if not items and snap.get("sidebar_ids"):
+        for cid in snap.get("sidebar_ids") or []:
+            if not cid:
+                continue
+            sc, sd = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=8.0)
+            if sc == 0 and sd.get("conv_found"):
+                items.append({
+                    "id": cid,
+                    "desc": str(sd.get("sidebar_desc") or ""),
+                    "busy": bool(sd.get("in_progress")),
+                    "needs_attention": bool(sd.get("needs_attention")),
+                })
+    pool = load_pool()
+    reap_dead_pool_leases(pool)
+    convs = pool.get("conversations") or {}
+    bdata = load_session_bindings()
+    bound_cids = {
+        str(v.get("conv_id") or "")
+        for v in (bdata.get("bindings") or {}).values()
+        if isinstance(v, dict) and v.get("conv_id")
+    }
+    task_labels_by_cid = collect_historical_task_labels_by_conv(STATE_DIR)
+
+    junk_candidates: list[dict] = []
+    repair_candidates: list[dict] = []
+    kept: list[dict] = []
+
+    for it in items:
+        cid = str(it.get("id") or "").strip()
+        desc = str(it.get("desc") or "").strip()
+        busy = bool(it.get("busy"))
+        attn = bool(it.get("needs_attention"))
+        if not cid:
+            continue
+        pentry = convs.get(cid) or {}
+        if busy or attn or (pentry.get("status") == "busy" and pid_alive(int(pentry.get("busy_pid") or 0))):
+            kept.append({"id": cid, "desc": desc, "reason": "busy_or_attention"})
+            continue
+        if cid in bound_cids or pentry.get("owned_by_pool") is False or bool(pentry.get("bound_session")):
+            kept.append({"id": cid, "desc": desc, "reason": "session_bound"})
+            continue
+        hist_labels = task_labels_by_cid.get(cid) or []
+        is_disguised_stub = (
+            is_junk_sidebar_title(desc)
+            or ("项目 No-time 自动化执行" in desc)
+            or ("项目任务自动执行" in desc)
+        )
+        if hist_labels or int(pentry.get("turns") or 0) >= 1:
+            if repair_titles and is_disguised_stub and hist_labels:
+                repaired_title = smart_truncate_conv_title("✅ " + " | ".join(hist_labels), MAX_CONV_TITLE_CHARS)
+                repair_candidates.append({"id": cid, "old_desc": desc, "new_title": repaired_title})
+            else:
+                kept.append({"id": cid, "desc": desc, "reason": "has_real_tasks"})
+            continue
+        if is_junk_sidebar_title(desc):
+            junk_candidates.append({"id": cid, "desc": desc})
+        else:
+            kept.append({"id": cid, "desc": desc, "reason": "user_conversation"})
+
+    deleted: list[dict] = []
+    repaired: list[dict] = []
+    errors: list[str] = []
+
+    if not dry_run:
+        for cand in repair_candidates:
+            with fair_lock("clean-repair-title", LOCK_PRIORITY_LOW, wait_sec=15.0) as locked:
+                if not locked:
+                    errors.append(f"rename lock timeout: {cand['id']}")
+                    continue
+                ok, err = rename_conversation_best_effort(cand["id"], cand["new_title"])
+                if ok:
+                    repaired.append(cand)
+                else:
+                    errors.append(f"rename {cand['id']}: {err}")
+        for cand in junk_candidates:
+            cid = cand["id"]
+            with fair_lock("clean-delete-junk", LOCK_PRIORITY_LOW, wait_sec=15.0) as locked:
+                if not locked:
+                    errors.append(f"delete lock timeout: {cid}")
+                    continue
+                # Re-verify under lock right before deleting so newly leased/bound or busy sessions are never touched
+                p_chk = load_pool()
+                reap_dead_pool_leases(p_chk)
+                pe_chk = (p_chk.get("conversations") or {}).get(cid) or {}
+                b_chk = load_session_bindings()
+                still_bound = any(
+                    isinstance(v, dict) and v.get("conv_id") == cid
+                    for v in (b_chk.get("bindings") or {}).values()
+                )
+                if (
+                    still_bound
+                    or pe_chk.get("owned_by_pool") is False
+                    or bool(pe_chk.get("bound_session"))
+                    or int(pe_chk.get("turns") or 0) >= 1
+                    or (pe_chk.get("status") == "busy" and pid_alive(int(pe_chk.get("busy_pid") or 0)))
+                ):
+                    continue
+                sc, sd = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=8.0)
+                if sc == 0 and (sd.get("in_progress") or sd.get("needs_attention")):
+                    continue
+                d_code, d_resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=15.0)
+                if d_code == 0 and d_resp.get("ok") and d_resp.get("deleted"):
+                    p_now = load_pool()
+                    if cid in (p_now.get("conversations") or {}):
+                        del p_now["conversations"][cid]
+                        save_pool(p_now)
+                    deleted.append(cand)
+                else:
+                    errors.append(f"delete {cid}: {d_resp.get('error', d_code)}")
+
+    result = {
+        "ok": len(errors) == 0,
+        "dry_run": dry_run,
+        "scanned": len(items),
+        "junk_found": junk_candidates,
+        "deleted": deleted,
+        "repair_found": repair_candidates,
+        "repaired": repaired,
+        "kept_count": len(kept),
+        "errors": errors,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        mode_tag = "【预览模式 --dry-run】" if dry_run else "【清理完成】"
+        print(f"{mode_tag} 扫描侧栏 {len(items)} 条会话：")
+        print(f"  - 识别 0 任务预热/测试垃圾窗：{len(junk_candidates)} 条" + ("" if dry_run else f"（已删除 {len(deleted)} 条）"))
+        for c in (junk_candidates if dry_run else deleted):
+            print(f"    🗑️  {c['id']} · {c['desc']}")
+        if repair_candidates:
+            print(f"  - 识别披着预热标题的真实任务窗：{len(repair_candidates)} 条" + ("" if dry_run else f"（已补回真标题 {len(repaired)} 条）"))
+            for r in (repair_candidates if dry_run else repaired):
+                print(f"    🏷️  {r['id']} : {r['old_desc']}  ->  {r['new_title']}")
+        print(f"  - 安全保留正常会话：{len(kept)} 条")
+        if errors:
+            print(f"  - 警告/失败：{'; '.join(errors)}")
+    return 0 if len(errors) == 0 else 1
 
 
 def cmd_status(args) -> int:
@@ -2863,6 +3386,8 @@ def cmd_run(args) -> int:
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent", "bridge") else ""
     active_user_alias = str(res_mount.get("active_user_alias") or "").strip()
+    if res_code == 0 and res_mount.get("ok"):
+        record_connected_mounts(res_mount.get("connected_folders"))
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2873,11 +3398,33 @@ def cmd_run(args) -> int:
         eprint(f"错误：创建任务目录或拷贝任务书失败：{exc}")
         return 2
 
-    target_conv_id = (getattr(args, "conv_id", None) or "").strip()
+    explicit_conv_id = (getattr(args, "conv_id", None) or "").strip()
+    session_key = (getattr(args, "session_key", None) or "").strip()
+    line_name = (getattr(args, "line", None) or "").strip()
+    app_tag = (getattr(args, "app_tag", None) or "").strip()
+    raw_conv_title = (getattr(args, "conv_title", None) or "").strip()
+    conv_title = smart_truncate_conv_title(raw_conv_title, MAX_CONV_TITLE_CHARS) if raw_conv_title else ""
+    if not conv_title and line_name:
+        conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+
+    bound_conv_id = ""
+    if session_key and not explicit_conv_id:
+        _bkey, bentry = lookup_session_binding(session_key, mount_dir or str(project_dir), active_user_alias)
+        if bentry and bentry.get("conv_id"):
+            if int(bentry.get("turns") or 0) < get_max_session_turns():
+                bound_conv_id = str(bentry["conv_id"]).strip()
+            if not conv_title and bentry.get("desired_title"):
+                conv_title = smart_truncate_conv_title(str(bentry["desired_title"]), MAX_CONV_TITLE_CHARS)
+
+    target_conv_id = explicit_conv_id or bound_conv_id
     if mount_mode == "bridge":
         prompt = build_bridge_prompt(project_dir, brief_dst, task_id, is_followup=bool(target_conv_id))
     else:
-        prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+        prompt = (
+            build_followup_prompt(project_dir, mount_dir, task_id, title_hint=conv_title)
+            if target_conv_id
+            else build_prompt(project_dir, mount_dir, task_id, title_hint=conv_title)
+        )
     requested_model_tier = detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -2887,17 +3434,13 @@ def cmd_run(args) -> int:
     started_ts = queued_ts
     # 依据: --timeout 单位为分钟，换算为秒（60.0）作为基础时限。
     base_timeout_sec = args.timeout * 60.0
-    line_name = (getattr(args, "line", None) or "").strip()
-    app_tag = (getattr(args, "app_tag", None) or "").strip()
-    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
-    if not conv_title and line_name:
-        conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
     rename_ok = False
     rename_err = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
     state = {
         "line": line_name,
         "app_tag": app_tag,
+        "session_key": session_key,
         "conv_title": conv_title,
         "task_id": task_id,
         "pid": os.getpid(),
@@ -3030,93 +3573,191 @@ def cmd_run(args) -> int:
     local_excluded_convs: set[str] = set()
     last_preferred_convs: list[str] = []
     dispatch_enter_ts: float | None = None
-    if target_conv_id:
-        with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
-            if not locked:
-                code = 13
-                resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-            else:
-                if dispatch_enter_ts is None:
-                    dispatch_enter_ts = time.time()
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
+    while True:
+        if target_conv_id:
+            switched_to_fresh = False
+            while True:
+                if time.time() >= dispatch_deadline_ts:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到绑定会话 {target_conv_id}）"}
+                    break
+                wait_busy_sleep = 0.0
+                recreate_bound_session = False
+                with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                    if not locked:
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                        break
+                    if dispatch_enter_ts is None:
+                        dispatch_enter_ts = time.time()
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                prev_turns_f = int((pool.get("conversations", {}).get(target_conv_id) or {}).get("turns") or 0)
-                max_followup = get_max_followup_turns()
-                if prev_turns_f >= max_followup:
-                    healthy, h_code, h_err = (
-                        False,
-                        EXIT_CODE_CONV_UNHEALTHY,
-                        f"原会话 {target_conv_id} 已达追问上限（{prev_turns_f}/{max_followup} 轮），请新开一张白纸会话继续，避免上下文膨胀",
-                    )
-                else:
-                    healthy, h_code, h_err, _ = check_conv_health_locked(target_conv_id, pool)
-                if not healthy:
-                    code = h_code
-                    resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
-                else:
-                    rem_dispatch = dispatch_deadline_ts - time.time()
-                    if rem_dispatch <= 0:
-                        code = 13
-                        resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                    else:
-                        target_mount = mount_dir or str(project_dir)
-                        c_code, c_resp = run_helper_json([
-                            "continue-conv",
-                            "--conv-id", target_conv_id,
-                            "--mount-dir", target_mount,
-                            "--prompt", prompt,
-                        ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
-                        if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
-                            code = 0
-                            resp = dict(c_resp)
-                            resp["dispatch_mode"] = "followup"
-                            resp["conv_id"] = target_conv_id
-                            resp.setdefault("mount_dir", target_mount)
-                            actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
-                            convs = pool.setdefault("conversations", {})
-                            prev_entry = convs.get(target_conv_id) or {}
-                            prev_turns = int(prev_entry.get("turns") or 0)
-                            convs[target_conv_id] = {
-                                "mount_dir": actual_mount_now,
-                                "status": "busy",
-                                "busy_pid": my_pid,
-                                "task_id": task_id,
-                                "turns": prev_turns + 1,
-                                "last_used_ts": time.time(),
-                                "last_done": False,
-                                "last_outcome": "running",
-                            }
-                            eff_title = conv_title or str(prev_entry.get("conv_title") or "")
-                            eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
-                            if eff_title:
-                                convs[target_conv_id]["conv_title"] = eff_title
-                            if eff_tag:
-                                convs[target_conv_id]["app_tag"] = eff_tag
+                    restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                    if restarted_app:
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
                             save_pool(pool)
-                            leased_conv_id = target_conv_id
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
-                        else:
-                            if c_resp.get("timeout"):
-                                code = 13
-                                err_f = c_resp.get("error") or f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"
-                            elif c_resp.get("needs_attention"):
-                                code = EXIT_CODE_NEEDS_ATTENTION
-                                err_f = f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派"
-                            elif c_resp.get("in_progress"):
-                                code = EXIT_CODE_CONV_UNHEALTHY
-                                err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
+
+                    pentry = (pool.get("conversations") or {}).get(target_conv_id) or {}
+                    bpid = int(pentry.get("busy_pid") or 0)
+                    if session_key and pentry.get("status") == "busy" and bpid and pid_alive(bpid):
+                        # 同反重力窗口并发多单：严格保持单窗，在锁外排队等前一单释放后再追问续跑
+                        wait_busy_sleep = 0.25
+                    else:
+                        prev_turns_f = int(pentry.get("turns") or 0)
+                        max_followup = get_max_session_turns() if session_key else get_max_followup_turns()
+                        if prev_turns_f >= max_followup:
+                            if session_key and not explicit_conv_id:
+                                remove_session_binding_by_conv(target_conv_id, active_user_alias)
+                                recreate_bound_session = True
                             else:
-                                code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
-                                err_f = f"{c_resp.get('error') or c_resp.get('message') or '同一对话追问失败'}，请改用新派"
-                            resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
-    else:
+                                code = EXIT_CODE_CONV_UNHEALTHY
+                                resp = {
+                                    "ok": False,
+                                    "code": code,
+                                    "error": f"原会话 {target_conv_id} 已达追问上限（{prev_turns_f}/{max_followup} 轮），请新开一张白纸会话继续，避免上下文膨胀",
+                                    "conv_id": target_conv_id,
+                                }
+                                break
+                        else:
+                            chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", target_conv_id, "--allow-tool-confirmation"])
+                            if chk_code != 0 or not chk_data.get("ok") or not chk_data.get("conv_found"):
+                                if session_key and not explicit_conv_id and not chk_data.get("screen_locked"):
+                                    # 用户在当前账号下删了旧绑定窗：仅解绑当前账号记录并无缝新建重绑
+                                    remove_session_binding_by_conv(target_conv_id, active_user_alias)
+                                    if target_conv_id in (pool.get("conversations") or {}):
+                                        del pool["conversations"][target_conv_id]
+                                        save_pool(pool)
+                                    recreate_bound_session = True
+                                else:
+                                    code = EXIT_CODE_CONV_UNHEALTHY
+                                    resp = {"ok": False, "code": code, "error": f"原会话 {target_conv_id} 未找到或不可用，无法追问，请改用新派", "conv_id": target_conv_id}
+                                    break
+                            elif chk_data.get("in_progress"):
+                                if session_key:
+                                    wait_busy_sleep = 0.5
+                                else:
+                                    code = EXIT_CODE_CONV_UNHEALTHY
+                                    resp = {"ok": False, "code": code, "error": f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派", "conv_id": target_conv_id}
+                                    break
+                            elif chk_data.get("needs_attention"):
+                                code = EXIT_CODE_NEEDS_ATTENTION
+                                resp = {"ok": False, "code": code, "error": f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派", "conv_id": target_conv_id}
+                                break
+                            else:
+                                rem_dispatch = dispatch_deadline_ts - time.time()
+                                if rem_dispatch <= 0:
+                                    code = 13
+                                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                                    break
+                                target_mount = mount_dir or str(project_dir)
+                                c_code, c_resp = run_helper_json([
+                                    "continue-conv",
+                                    "--conv-id", target_conv_id,
+                                    "--mount-dir", target_mount,
+                                    "--prompt", prompt,
+                                ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
+                                if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
+                                    code = 0
+                                    resp = dict(c_resp)
+                                    resp["dispatch_mode"] = "session_reuse" if session_key else "followup"
+                                    resp["conv_id"] = target_conv_id
+                                    resp.setdefault("mount_dir", target_mount)
+                                    actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
+                                    convs = pool.setdefault("conversations", {})
+                                    prev_entry = convs.get(target_conv_id) or {}
+                                    prev_turns = int(prev_entry.get("turns") or 0)
+                                    convs[target_conv_id] = {
+                                        "mount_dir": actual_mount_now,
+                                        "user_alias": active_user_alias or str(prev_entry.get("user_alias") or ""),
+                                        "owned_by_pool": False if session_key else bool(prev_entry.get("owned_by_pool", True)),
+                                        "bound_session": session_key or str(prev_entry.get("bound_session") or ""),
+                                        "status": "busy",
+                                        "busy_pid": my_pid,
+                                        "task_id": task_id,
+                                        "turns": prev_turns + 1,
+                                        "last_used_ts": time.time(),
+                                        "last_done": False,
+                                        "last_outcome": "running",
+                                    }
+                                    eff_title = conv_title or str(prev_entry.get("conv_title") or "")
+                                    eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
+                                    if eff_title:
+                                        convs[target_conv_id]["conv_title"] = eff_title
+                                    if eff_tag:
+                                        convs[target_conv_id]["app_tag"] = eff_tag
+                                    save_pool(pool)
+                                    leased_conv_id = target_conv_id
+                                    need_rename = bool(conv_title)
+                                    if session_key:
+                                        _bk, prev_b = lookup_session_binding(session_key, actual_mount_now, active_user_alias)
+                                        already_synced = str((prev_b or {}).get("synced_title") or "")
+                                        need_rename = bool(conv_title) and (conv_title != already_synced)
+                                        upsert_session_binding(
+                                            session_key,
+                                            actual_mount_now,
+                                            active_user_alias,
+                                            target_conv_id,
+                                            desired_title=conv_title,
+                                            inc_turn=True,
+                                        )
+                                    if need_rename:
+                                        rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
+                                        if rename_ok and session_key:
+                                            upsert_session_binding(
+                                                session_key,
+                                                actual_mount_now,
+                                                active_user_alias,
+                                                target_conv_id,
+                                                desired_title=conv_title,
+                                                synced_title=conv_title,
+                                            )
+                                    break
+                                elif session_key and c_resp.get("in_progress"):
+                                    wait_busy_sleep = 0.5
+                                elif session_key and not explicit_conv_id and c_resp.get("conv_found") is False:
+                                    remove_session_binding_by_conv(target_conv_id, active_user_alias)
+                                    recreate_bound_session = True
+                                else:
+                                    if c_resp.get("timeout"):
+                                        code = 13
+                                        err_f = c_resp.get("error") or f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"
+                                    elif c_resp.get("needs_attention"):
+                                        code = EXIT_CODE_NEEDS_ATTENTION
+                                        err_f = f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派"
+                                    elif c_resp.get("in_progress"):
+                                        code = EXIT_CODE_CONV_UNHEALTHY
+                                        err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
+                                    else:
+                                        code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
+                                        err_f = f"{c_resp.get('error') or c_resp.get('message') or '同一对话追问失败'}，请改用新派"
+                                    resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
+                                    break
+                if recreate_bound_session:
+                    target_conv_id = ""
+                    force_new_conv = True
+                    switched_to_fresh = True
+                    prompt = (
+                        build_bridge_prompt(project_dir, brief_dst, task_id, is_followup=False)
+                        if mount_mode == "bridge"
+                        else build_prompt(project_dir, mount_dir, task_id, title_hint=conv_title)
+                    )
+                    state["prompt"] = prompt
+                    save_state(state_file, state)
+                    break
+                if wait_busy_sleep > 0:
+                    time.sleep(min(wait_busy_sleep, max(0.05, dispatch_deadline_ts - time.time())))
+                    continue
+                break
+            if switched_to_fresh:
+                continue
+            break
+
+        # Not target_conv_id yet: check inside fair_lock("dispatch") for TOCTOU sibling creation before creating a window!
+        if session_key:
+            force_new_conv = True
+        redirected_to_bound = False
         while True:
             if time.time() >= dispatch_deadline_ts:
                 code = 13
@@ -3195,6 +3836,20 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
+                if session_key and not explicit_conv_id:
+                    _bk_now, bentry_now = lookup_session_binding(session_key, mount_dir or str(project_dir), active_user_alias)
+                    if bentry_now and bentry_now.get("conv_id") and int(bentry_now.get("turns") or 0) < get_max_session_turns():
+                        # TOCTOU 防护：等待锁期间同反重力窗口的首单已完成建窗绑定，立即转入同窗追问队列，绝不双建窗口！
+                        target_conv_id = str(bentry_now["conv_id"]).strip()
+                        prompt = (
+                            build_bridge_prompt(project_dir, brief_dst, task_id, is_followup=True)
+                            if mount_mode == "bridge"
+                            else build_followup_prompt(project_dir, mount_dir, task_id, title_hint=conv_title)
+                        )
+                        state["prompt"] = prompt
+                        save_state(state_file, state)
+                        redirected_to_bound = True
+                        break
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
@@ -3256,10 +3911,12 @@ def cmd_run(args) -> int:
                             convs = pool.setdefault("conversations", {})
                             prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
                             prev_entry_alias = str((convs.get(cid) or {}).get("user_alias") or "")
+                            eff_alias = str(resp.get("active_user_alias") or active_user_alias or prev_entry_alias)
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
-                                "user_alias": str(resp.get("active_user_alias") or active_user_alias or prev_entry_alias),
-                                "owned_by_pool": True,
+                                "user_alias": eff_alias,
+                                "owned_by_pool": False if session_key else True,
+                                "bound_session": session_key or "",
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -3274,8 +3931,26 @@ def cmd_run(args) -> int:
                                 convs[cid]["app_tag"] = app_tag
                             save_pool(pool)
                             leased_conv_id = cid
+                            if session_key:
+                                upsert_session_binding(
+                                    session_key,
+                                    actual_mount_now,
+                                    eff_alias,
+                                    cid,
+                                    desired_title=conv_title,
+                                    inc_turn=True,
+                                )
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
+                                if rename_ok and session_key:
+                                    upsert_session_binding(
+                                        session_key,
+                                        actual_mount_now,
+                                        eff_alias,
+                                        cid,
+                                        desired_title=conv_title,
+                                        synced_title=conv_title,
+                                    )
                     elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
@@ -3336,6 +4011,9 @@ def cmd_run(args) -> int:
                 time.sleep(min(poll_sec, 2.0))
                 continue
             break
+        if redirected_to_bound:
+            continue
+        break
 
     if code == 0 and resp.get("ok") and not (leased_conv_id or resp.get("conv_id")):
         code = 13
@@ -4005,15 +4683,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "maintain-pool", "delete-conv", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / maintain-pool / delete-conv / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "maintain-pool", "delete-conv", "clean-junk", "sync-session-title", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / maintain-pool / delete-conv / clean-junk / sync-session-title / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
-    p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
-    p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
+    p.add_argument("--session-key", help="反重力或宿主会话唯一标识（如 agy:<uuid>），实现 1:1 窗口绑定持续续跑")
+    p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤72 字，智能保尾）")
+    p.add_argument("--title", help="配合 rename-conv / sync-session-title 子命令使用的目标标题")
+    p.add_argument("--dry-run", action="store_true", help="配合 clean-junk 使用，只预览待删垃圾窗而不实际删除")
+    p.add_argument("--repair-titles", action="store_true", help="配合 clean-junk 使用，自动把披着预热标题的真实历史任务窗补回真标题")
     p.add_argument("--app-tag", help="运行目录对应的 4 位短编号（写进任务状态与池记录）")
     p.add_argument("--line", help="派活所属线名（未显式传 --conv-title 时可自动拼标题）")
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
@@ -4053,6 +4734,10 @@ def main() -> int:
         return cmd_maintain_pool(args)
     if args.command == "delete-conv":
         return cmd_delete_conv(args)
+    if args.command == "clean-junk":
+        return cmd_clean_junk(args)
+    if args.command == "sync-session-title":
+        return cmd_sync_session_title(args)
     if args.command == "pool-status":
         return cmd_pool_status(args)
     if args.command == "pool-free":
@@ -4062,7 +4747,7 @@ def main() -> int:
     if args.command == "conv-health":
         return cmd_conv_health(args)
     if args.command == "rename-conv":
-        title = (args.title or args.conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
+        title = smart_truncate_conv_title(args.title or args.conv_title or "", MAX_CONV_TITLE_CHARS)
         if not args.conv_id or not title:
             parser.error("rename-conv 需要 --conv-id 和 --title")
         with fair_lock("rename-conv", LOCK_PRIORITY_LOW):

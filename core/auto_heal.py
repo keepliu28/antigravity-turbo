@@ -157,22 +157,25 @@ def maybe_clear_stale_pause(state_dir: Path | None = None, *, force: bool = Fals
 def try_dismiss_backup_prompt(cli_bin: Path | None = None) -> bool:
     if not is_gemini_app_running():
         return False
+    handled, code, out = call_daemon("dismiss-backup-prompt", [], timeout_sec=3.0)
+    if handled and code == 0 and out:
+        return bool(re.search(r'"backup_skipped"\s*:\s*true', out, re.I))
     cbin = cli_bin or _default_cli_bin()
-    if not cbin.is_file():
+    helper = cbin.parent / ("gemini-uia-helper.exe" if IS_WINDOWS else "gemini-ax-helper")
+    if not cbin.is_file() or not helper.is_file():
         return False
     try:
-        cmd = build_cli_cmd(cbin, ["dismiss-backup-prompt"])
         proc = subprocess.run(
-            cmd,
+            [str(helper), "dismiss-backup-prompt"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=6,
+            timeout=4,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
         )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        return bool(re.search(r'"backup_skipped"\s*:\s*true', out, re.I)) or "dismissed backup" in out.lower()
+        out_s = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return bool(re.search(r'"backup_skipped"\s*:\s*true', out_s, re.I)) or "dismissed backup" in out_s.lower()
     except Exception:
         return False
 
@@ -361,15 +364,28 @@ def run_auto_heal(
         actions.append("restarted_corrupted_gemini_app")
         sidebar_snap = _fetch_live_sidebar_snapshot(cli_bin)
     if sidebar_snap:
-        live_ids = list(sidebar_snap.get("sidebar_ids") or [])
+        live_ids = [str(x) for x in (sidebar_snap.get("sidebar_ids") or []) if str(x).strip()]
         active_alias = str(sidebar_snap.get("active_user_alias") or "")
         connected_roots = [str(r) for r in (sidebar_snap.get("connected_folders") or []) if r]
+        if connected_roots:
+            try:
+                cm_file = st_dir / "connected_mounts.json"
+                tmp_cm = cm_file.with_name(f".connected_mounts.{os.getpid()}.tmp")
+                tmp_cm.write_text(
+                    json.dumps({"mounts": connected_roots, "updated_ts": round(time.time(), 3)}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                tmp_cm.replace(cm_file)
+            except OSError:
+                pass
         if live_ids:
             ev = evict_ghost_pool_slots(live_ids, active_user_alias=active_alias, state_dir=st_dir)
             evicted_ghosts = int(ev.get("evicted") or 0)
             if evicted_ghosts > 0:
                 actions.append(f"evicted_ghost_slots:{evicted_ghosts}")
-        if (str(reason).startswith("retry_code13") or "restarted_corrupted_gemini_app" in actions) and target_dir and connected_roots:
+        # Default to zero pre-warmed windows: never spawn unsolicited [gapp-pool] slots unless explicitly opted in
+        allow_auto_prewarm = os.environ.get("GEMINI_APP_ENABLE_AUTO_PREWARM", "").strip().lower() in ("1", "true", "yes")
+        if allow_auto_prewarm and (str(reason).startswith("retry_code13") or "restarted_corrupted_gemini_app" in actions) and target_dir and connected_roots:
             best_mount = ""
             for root in sorted(connected_roots, key=len, reverse=True):
                 if is_subpath(target_dir, root):

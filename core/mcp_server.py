@@ -14,12 +14,15 @@ import datetime
 import json
 import os
 import random
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -27,7 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from auto_heal import run_auto_heal, summarize_watchdog_telemetry
+from auto_heal import is_subpath, run_auto_heal, summarize_watchdog_telemetry
 from cache_cleaner import ensure_mount_under_limit, read_cleanup_summary
 from daemon_client import call_daemon, ensure_daemon_running, ping_daemon
 from platform_utils import (
@@ -459,6 +462,152 @@ def _cleanup_old_async_jobs() -> None:
         pass
 
 
+_STATUS_ICONS = ("🔄", "✅", "❔", "⏸️", "❌")
+
+
+def _read_agy_pbtxt_title(conv_id: str) -> str:
+    if not conv_id:
+        return ""
+    pb = Path.home() / ".gemini" / "antigravity" / "annotations" / f"{conv_id}.pbtxt"
+    if not pb.is_file():
+        return ""
+    try:
+        raw = pb.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'title:\s*"((?:\\.|[^"\\])*)"', raw)
+        if not m:
+            return ""
+        val = m.group(1).replace('\\"', '"').replace("\\\\", "\\").strip()
+        return val
+    except Exception:
+        return ""
+
+
+def _format_synced_conv_title(agy_title: str, label: str, project_dir: str) -> str:
+    clean_agy = " ".join(str(agy_title or "").split()).strip()
+    clean_lbl = " ".join(str(label or "").split()).strip()
+    if clean_agy:
+        if any(clean_agy.startswith(ic) for ic in _STATUS_ICONS):
+            return clean_agy
+        return f"🔄 {clean_agy}"
+    if clean_lbl:
+        if any(clean_lbl.startswith(ic) for ic in _STATUS_ICONS):
+            return clean_lbl
+        return f"🔄 {clean_lbl}"
+    return f"🔄 {Path(project_dir).name or 'GA任务'}"
+
+
+_BROAD_SYSTEM_ROOTS = {
+    "/",
+    "/users",
+    "/home",
+    "/volumes",
+    "/private",
+    "/var",
+    "/private/var",
+    "/var/folders",
+    "/private/var/folders",
+    "/tmp",
+    "/private/tmp",
+}
+
+
+def _project_matches_workspace(project_dir: str, workspace_root: str) -> bool:
+    proj = str(project_dir or "").strip()
+    ws = str(workspace_root or "").strip()
+    if not proj or not ws:
+        return False
+    proj_key = norm_path_key(proj)
+    ws_key = norm_path_key(ws)
+    if not proj_key or not ws_key:
+        return False
+    if proj_key == ws_key:
+        return True
+    home_key = norm_path_key(str(Path.home()))
+    if ws_key in _BROAD_SYSTEM_ROOTS or (home_key and ws_key == home_key):
+        return False
+    if IS_WINDOWS and len(ws_key.rstrip("\\/")) <= 3:
+        return False
+    return is_subpath(proj, ws)
+
+
+def _resolve_antigravity_session(project_dir: str, label: str = "") -> tuple[str, str]:
+    """Resolve (session_key, conv_title) for the Antigravity project window owning project_dir.
+    Strictly matches workspace/cwd path boundaries so concurrent Antigravity windows never hijack each other."""
+    if os.environ.get("GEMINI_APP_DISABLE_SESSION_BINDING", "").strip().lower() in ("1", "true", "yes"):
+        return "", (_format_synced_conv_title("", label, project_dir) if label else "")
+
+    proj_str = str(project_dir or "").strip()
+    now = time.time()
+
+    # 1. Primary: scan per-conversation beacons in STATE_DIR/agy_sessions/*.json (+ agy_active_session.json)
+    candidates: list[tuple[float, dict]] = []
+    sess_dir = STATE_DIR / "agy_sessions"
+    if sess_dir.is_dir():
+        for sf in sess_dir.glob("*.json"):
+            try:
+                b = json.loads(sf.read_text(encoding="utf-8"))
+                if isinstance(b, dict):
+                    candidates.append((float(b.get("updated_ts") or b.get("ts") or 0.0), b))
+            except Exception:
+                continue
+    beacon_file = STATE_DIR / "agy_active_session.json"
+    if beacon_file.is_file():
+        try:
+            b = json.loads(beacon_file.read_text(encoding="utf-8"))
+            if isinstance(b, dict):
+                candidates.append((float(b.get("updated_ts") or b.get("ts") or 0.0), b))
+        except Exception:
+            pass
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    seen_ids: set[str] = set()
+    for ts, b in candidates:
+        agy_id = str(b.get("conv_id") or "").strip()
+        if not agy_id or agy_id == "unknown" or agy_id in seen_ids:
+            continue
+        seen_ids.add(agy_id)
+        if (now - ts) > 86400:
+            continue
+        roots = [str(b.get("cwd") or "").strip()] + [str(p or "").strip() for p in (b.get("workspace_paths") or [])]
+        roots = [r for r in roots if r]
+        if proj_str and roots and any(_project_matches_workspace(proj_str, r) for r in roots):
+            live_title = _read_agy_pbtxt_title(agy_id) or str(b.get("title") or "").strip()
+            return f"agy:{agy_id}", _format_synced_conv_title(live_title, label, project_dir)
+
+    # 2. Fallback: read-only lookup in Antigravity conversation_summaries.db by strict workspace boundary
+    raw_db = os.environ.get("GEMINI_APP_AGY_SUMMARIES_DB", "").strip()
+    db_path = Path(raw_db) if raw_db else (Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db")
+    if db_path.is_file() and proj_str:
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT conversation_id, title, workspace_uris FROM conversation_summaries "
+                    "WHERE nesting_depth = 0 ORDER BY last_user_input_time DESC LIMIT 20"
+                ).fetchall()
+            finally:
+                conn.close()
+            for cid, db_title, ws_raw in rows:
+                cid_s = str(cid or "").strip()
+                if not cid_s:
+                    continue
+                matched = False
+                for m in re.findall(r"file:///[^\s\"'\],]+", str(ws_raw or "")):
+                    ws_path = urllib.parse.unquote(m[len("file://") :])
+                    if IS_WINDOWS and ws_path.startswith("/") and len(ws_path) > 2 and ws_path[2] == ":":
+                        ws_path = ws_path[1:]
+                    if _project_matches_workspace(proj_str, ws_path):
+                        matched = True
+                        break
+                if matched:
+                    live_title = _read_agy_pbtxt_title(cid_s) or str(db_title or "").strip()
+                    return f"agy:{cid_s}", _format_synced_conv_title(live_title, label, project_dir)
+        except Exception:
+            pass
+
+    return "", (_format_synced_conv_title("", label, project_dir) if label else "")
+
+
 def _run_dispatch(
     project_dir: str,
     brief_text: str,
@@ -467,9 +616,19 @@ def _run_dispatch(
     heavy: bool = False,
     label: str = "",
     profile: str = "",
+    session_key: str = "",
 ) -> dict:
     _record_dispatch_receipt(project_dir, "followup" if conv_id else "sync", profile=profile, label=label)
     final_brief = _compose_brief(project_dir, brief_text, heavy, profile)
+    eff_session_key = session_key
+    eff_conv_title = ""
+    if not conv_id:
+        auto_sk, auto_title = _resolve_antigravity_session(project_dir, label)
+        if not eff_session_key:
+            eff_session_key = auto_sk
+        eff_conv_title = auto_title
+    elif label:
+        eff_conv_title = _format_synced_conv_title("", label, project_dir)
     t0 = time.monotonic()
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
         tf.write(final_brief)
@@ -478,6 +637,10 @@ def _run_dispatch(
         cmd = build_cli_cmd(CLI_BIN, ["--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)])
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
+        elif eff_session_key:
+            cmd.extend(["--session-key", eff_session_key])
+        if eff_conv_title:
+            cmd.extend(["--conv-title", eff_conv_title])
         proc, retries = _invoke_cli_with_self_heal(cmd, project_dir)
         dur = round(max(0.0, time.monotonic() - t0), 2)
         if proc.returncode != 0:
@@ -563,6 +726,13 @@ def _run_dispatch_async(
     out_log = ASYNC_JOBS_DIR / f"{job_id}.out.log"
     err_log = ASYNC_JOBS_DIR / f"{job_id}.err.log"
 
+    eff_session_key = ""
+    eff_conv_title = ""
+    if not conv_id:
+        eff_session_key, eff_conv_title = _resolve_antigravity_session(project_dir, label)
+    elif label:
+        eff_conv_title = _format_synced_conv_title("", label, project_dir)
+
     brief_path.write_text(final_brief, encoding="utf-8")
     started_ts = time.time()
     meta = {
@@ -573,6 +743,8 @@ def _run_dispatch_async(
         "heavy": bool(heavy),
         "timeout": float(timeout),
         "conv_id": conv_id or "",
+        "session_key": eff_session_key,
+        "conv_title": eff_conv_title,
         "brief_path": str(brief_path),
         "done_path": str(done_path),
         "out_log": str(out_log),
@@ -629,14 +801,26 @@ def _execute_async_job_worker(meta_path_str: str) -> int:
     project_dir = meta["dir"]
     timeout = float(meta.get("timeout", 15))
     conv_id = str(meta.get("conv_id") or "")
+    session_key = str(meta.get("session_key") or "")
+    conv_title = str(meta.get("conv_title") or "")
     heavy = bool(meta.get("heavy", False))
     label = str(meta.get("label") or Path(project_dir).name)
     profile = str(meta.get("profile") or "")
+    if not conv_id and not session_key:
+        session_key, auto_title = _resolve_antigravity_session(project_dir, label)
+        if not conv_title:
+            conv_title = auto_title
+    elif not conv_title and label:
+        conv_title = _format_synced_conv_title("", label, project_dir)
     brief_text = brief_path.read_text(encoding="utf-8", errors="replace") if brief_path.is_file() else ""
 
     cmd = build_cli_cmd(CLI_BIN, ["--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)])
     if conv_id:
         cmd.extend(["--conv-id", conv_id])
+    elif session_key:
+        cmd.extend(["--session-key", session_key])
+    if conv_title:
+        cmd.extend(["--conv-title", conv_title])
 
     t0 = time.monotonic()
     proc, retries = _invoke_cli_with_self_heal(cmd, project_dir)
@@ -825,9 +1009,11 @@ def _read_pool_summary() -> dict:
 
 
 def _start_idle_pool_maintainer() -> None:
-    """Zero-touch background thread: when user keyboard/mouse is idle >=15s, keeps 3 fresh 0-turn blank sheets
-    warm and deletes oldest retired pool conversations once retired count exceeds 5."""
+    """Optional background pool maintainer: OFF by default to prevent unsolicited empty/pre-warm windows.
+    Only runs if GEMINI_APP_ENABLE_IDLE_MAINTAINER=1 is explicitly set."""
     if os.environ.get("GEMINI_APP_DISABLE_IDLE_MAINTAINER", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if os.environ.get("GEMINI_APP_ENABLE_IDLE_MAINTAINER", "").strip().lower() not in ("1", "true", "yes"):
         return
     if os.environ.get("GEMINI_APP_RUN_BIN", "").strip() and CLI_BIN.name != "gemini-app-run":
         return
@@ -837,9 +1023,9 @@ def _start_idle_pool_maintainer() -> None:
         while True:
             try:
                 summary = _read_pool_summary()
-                target_fresh = max(1, min(6, int(os.environ.get("GEMINI_APP_RUN_TARGET_FRESH_SLOTS", "3") or "3")))
+                target_fresh = max(0, min(6, int(os.environ.get("GEMINI_APP_RUN_TARGET_FRESH_SLOTS", "0") or "0")))
                 max_retired = max(1, int(os.environ.get("GEMINI_APP_RUN_MAX_RETIRED_HISTORY", "5") or "5"))
-                needs_work = (summary["idle"] < target_fresh) or (summary["retired"] > max_retired)
+                needs_work = (target_fresh > 0 and summary["idle"] < target_fresh) or (summary["retired"] > max_retired)
                 if needs_work and CLI_BIN.is_file():
                     min_idle = float(os.environ.get("GEMINI_APP_RUN_IDLE_REFILL_SEC", "15.0") or "15.0")
                     can_run = True

@@ -169,7 +169,7 @@ report = {
     "version": local_version,
     "latest_version": latest_version,
     "update_available": update_available,
-    "ready": len(manual_steps) == 0 and mcp_ok and plugin_dir.is_dir() and plugin_enabled and pool_slots > 0,
+    "ready": len(manual_steps) == 0 and mcp_ok and plugin_dir.is_dir() and plugin_enabled,
     "checks": {
         "arch_arm64": arch == "arm64",
         "macos_version": mac_ver,
@@ -191,13 +191,9 @@ report = {
     },
     "manual_steps_needed": manual_steps,
     "next_auto_action": (
-        "请先完成 manual_steps_needed 中的人工开关，再运行 ag-turbo pool 4 预热 4 槽。"
+        "请先完成 manual_steps_needed 中的人工开关，再运行 ag-turbo doctor 复检。"
         if manual_steps
-        else (
-            "运行 ag-turbo pool 4 预热 4 个并发槽位，然后按 Cmd+Q 重启 Antigravity 即可全自动生效。"
-            if pool_slots < 4
-            else "全部就绪！按 Cmd+Q 重启 Antigravity（若刚安装）即可体验免 /ga 双核自动调度与双语左侧看板。"
-        )
+        else "全部就绪！已启用 1:1 按需会话绑定（零预热空窗），按 Cmd+Q 重启 Antigravity（若刚安装）即可全自动生效。"
     ),
     "note": check_msg,
 }
@@ -216,7 +212,7 @@ print(f"{mark(c['node_installed'])} Node.js | {mark(c['swiftc_installed'])} swif
 print(f"{mark(c['gemini_app_installed'])} Gemini.app 已安装 | {mark(c['gemini_app_running'])} 运行中")
 print(f"{mark(c['accessibility_granted'])} macOS 辅助功能权限")
 print(f"{mark(len(c['connected_folders']) > 0)} 已关联父目录: {c['connected_folders'] or '无'}")
-print(f"{mark(c['pool_slots'] > 0)} 后台并发槽位: {c['pool_slots']} 槽")
+print(f"✅ 会话模式: 1:1 按需绑定与实时标题同步（零预热空窗，当前池记录 {c['pool_slots']} 条）")
 print(f"{mark(c['mcp_configured'])} 异步双核 MCP | {mark(c['router_plugin_installed'])} 自动分诊插件 | {mark(c['watchdog_stop_hook'])} Watchdog 漏跑监测 | {mark(c['mount_files_under_100k'])} 挂载缓存<100k | {mark(c['anti_recursion_clean'])} 防套娃隔离")
 
 if manual_steps:

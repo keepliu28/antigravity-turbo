@@ -214,7 +214,193 @@ with tempfile.TemporaryDirectory() as rtd:
         }), encoding="utf-8")
         assert ga_run.get_backup_check_interval_sec(mnt) == ga_run.BACKUP_CHECK_LOW_RISK_INTERVAL_SEC
         assert ga_run.get_backup_check_interval_sec(mnt + "_big") == ga_run.BACKUP_CHECK_INTERVAL_SEC
-        print("1-TASK-1-SHEET, RETIRED-5 GC & SMART BACKUP POLL TESTS PASSED!")
+
+        # 3d. Verify zero pre-warm default, smart tail-preserving title truncation & 1:1 session binding + parallel queue + deleted-window self-heal
+        assert ga_run.TARGET_FRESH_SLOTS_PER_MOUNT == 0, "Default pre-warm slots must be 0"
+        long_title = "🔄 初始大架构调研与选型 | 数据库分表方案 | 鉴权网关升级 | 支付对账流水线 | 当前正在跑的灰度监控看板"
+        trunc = ga_run.smart_truncate_conv_title(long_title, 42)
+        assert trunc.startswith("🔄 ") and "…" in trunc and "灰度监控看板" in trunc and len(trunc) <= 42, trunc
+
+        # Verify session-bound conversation is protected from pool GC and idle pruning
+        ga_run.upsert_session_binding("agy:sess-1", mnt, "u1", "sidebar.conversation.c_bound_1", desired_title="🔄 任务一", synced_title="🔄 任务一", inc_turn=True)
+        _, bfound = ga_run.lookup_session_binding("agy:sess-1", mnt, "u1")
+        assert bfound["conv_id"] == "sidebar.conversation.c_bound_1" and bfound["turns"] == 1
+
+        pool_with_bound = {
+            "conversations": {
+                "sidebar.conversation.c_bound_1": {"mount_dir": mnt, "user_alias": "u1", "owned_by_pool": False, "bound_session": "agy:sess-1", "status": "idle", "turns": 8, "retired_at": 1.0},
+            }
+        }
+        assert ga_run.select_retired_to_delete(pool_with_bound, max_keep=0) == [], "Bound session must NEVER be GC-deleted"
+        assert ga_run.prune_idle_pool_entries(pool_with_bound, max_idle_per_mount=0) == 0, "Bound session must NEVER be pruned"
+
+        # Verify multi-account binding isolation: switching from u1 to u2 must NEVER match or delete u1's binding
+        ga_run.upsert_session_binding("agy:acct-test", mnt, "", "sidebar.conversation.c_u1_init", desired_title="🔄 U1")
+        ga_run.upsert_session_binding("agy:acct-test", mnt, "u1", "sidebar.conversation.c_u1_init", desired_title="🔄 U1")
+        _, miss_u2 = ga_run.lookup_session_binding("agy:acct-test", mnt, "u2")
+        assert miss_u2 is None, f"Account u2 must NOT see u1's binding: {miss_u2}"
+        ga_run.remove_session_binding_by_conv("sidebar.conversation.c_u1_init", "u2")
+        _, still_u1 = ga_run.lookup_session_binding("agy:acct-test", mnt, "u1")
+        assert still_u1 and still_u1["conv_id"] == "sidebar.conversation.c_u1_init", "u1 binding must survive u2 removal"
+
+        # Verify multi-window beacon path boundary isolation (/work/app vs /work/app-v2 & unrelated active window + degenerate root rejection)
+        import mcp_server as mcp_mod, sqlite3
+        orig_mcp_state = mcp_mod.STATE_DIR
+        orig_db_env = os.environ.get("GEMINI_APP_AGY_SUMMARIES_DB")
+        b_state = rtd_p / "beacon_state"
+        (b_state / "agy_sessions").mkdir(parents=True, exist_ok=True)
+        now_b = time.time()
+        (b_state / "agy_sessions" / "win-A.json").write_text(json.dumps({"conv_id": "win-A", "title": "🔄 项目A", "cwd": str(rtd_p / "app"), "ts": now_b - 60}), encoding="utf-8")
+        (b_state / "agy_sessions" / "win-B.json").write_text(json.dumps({"conv_id": "win-B", "title": "🔄 项目B", "cwd": str(rtd_p / "app-v2"), "ts": now_b}), encoding="utf-8")
+        (b_state / "agy_active_session.json").write_text(json.dumps({"conv_id": "win-B", "title": "🔄 项目B", "cwd": str(rtd_p / "app-v2"), "ts": now_b}), encoding="utf-8")
+        mock_db = b_state / "mock_summaries.db"
+        conn = sqlite3.connect(str(mock_db))
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, nesting_depth INT, last_user_input_time REAL)")
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, 0, ?)", ("win-root", "BroadRoot", '["file:///"]', now_b + 10))
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, 0, ?)", ("win-db", "🔄 数据库项目", f'["file://{rtd_p / "db-proj"}"]', now_b))
+        conn.commit()
+        conn.close()
+        mcp_mod.STATE_DIR = b_state
+        os.environ["GEMINI_APP_AGY_SUMMARIES_DB"] = str(mock_db)
+        try:
+            sk_a, ttl_a = mcp_mod._resolve_antigravity_session(str(rtd_p / "app" / "sub"), "子模块")
+            sk_b, ttl_b = mcp_mod._resolve_antigravity_session(str(rtd_p / "app-v2" / "sub"), "子模块")
+            sk_db, ttl_db = mcp_mod._resolve_antigravity_session(str(rtd_p / "db-proj" / "pkg"), "子包")
+            sk_none, _ = mcp_mod._resolve_antigravity_session(str(rtd_p / "unrelated"), "独立目录")
+            assert sk_a == "agy:win-A" and ttl_a == "🔄 项目A", (sk_a, ttl_a)
+            assert sk_b == "agy:win-B" and ttl_b == "🔄 项目B", (sk_b, ttl_b)
+            assert sk_db == "agy:win-db" and ttl_db == "🔄 数据库项目", (sk_db, ttl_db)
+            assert sk_none == "", f"Unrelated workspace must NOT hijack recent active window or broad '/' root: {sk_none}"
+        finally:
+            mcp_mod.STATE_DIR = orig_mcp_state
+            if orig_db_env is None:
+                os.environ.pop("GEMINI_APP_AGY_SUMMARIES_DB", None)
+            else:
+                os.environ["GEMINI_APP_AGY_SUMMARIES_DB"] = orig_db_env
+
+        # End-to-end Grief-Swarm concurrency test: 2 simultaneous dispatches in same Antigravity window MUST serialize onto 1 Gemini conversation (0 extra windows!), and recreate cleanly if deleted
+        ws_dir = rtd_p / "ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        brief1 = rtd_p / "b1.md"; brief1.write_text("Task 1\n", encoding="utf-8")
+        brief2 = rtd_p / "b2.md"; brief2.write_text("Task 2\n", encoding="utf-8")
+        brief3 = rtd_p / "b3.md"; brief3.write_text("Task 3 after user deleted chat\n", encoding="utf-8")
+        p1_flag = rtd_p / "p1_entered_dispatch.flag"
+        mock_state_file = rtd_p / "mock_helper_state.json"
+        mock_state_file.write_text(json.dumps({"created_count": 0, "continued_count": 0, "deleted_cids": [], "renamed": {}}), encoding="utf-8")
+        mock_helper = rtd_p / "mock-ax-helper"
+        mock_helper.write_text(f"""#!/usr/bin/env python3
+import fcntl, json, re, sys, time
+from pathlib import Path
+
+st_path = Path("{mock_state_file}")
+lk_path = Path("{mock_state_file}.lock")
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+def get_arg(flag):
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else ""
+
+with lk_path.open("a+") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    st = json.loads(st_path.read_text(encoding="utf-8"))
+    if cmd == "resolve-mount":
+        d = get_arg("--dir")
+        out = {{"ok": True, "code": 0, "folder_mode": "exact", "mount_dir": "{ws_dir}", "connected_folders": ["{ws_dir}"], "active_user_alias": "u1"}}
+    elif cmd == "check":
+        out = {{"ok": True, "code": 0, "trusted": True, "gemini_running": True, "gemini_installed": True, "connected_folders": ["{ws_dir}"], "active_user_alias": "u1"}}
+    elif cmd == "dispatch":
+        st["created_count"] += 1
+        cid = f"sidebar.conversation.c_bound_{{st['created_count']}}"
+        prompt = get_arg("--prompt")
+        m = re.search(r"\\.gemini-task/([^/\\s]+)/result\\.md", prompt)
+        if not m:
+            m = re.search(r"\\.gemini-task/([^/\\s]+)/brief\\.md", prompt)
+        if m:
+            res_p = Path("{ws_dir}") / ".gemini-task" / m.group(1) / "result.md"
+            res_p.parent.mkdir(parents=True, exist_ok=True)
+            Path("{p1_flag}").write_text("1", encoding="utf-8")
+            # Hold busy briefly on first task so concurrent second task deterministically hits TOCTOU & busy queue!
+            time.sleep(0.35)
+            res_p.write_text("状态: ok\\nDONE\\n", encoding="utf-8")
+        st_path.write_text(json.dumps(st), encoding="utf-8")
+        out = {{"ok": True, "code": 0, "conv_id": cid, "mount_dir": "{ws_dir}", "active_user_alias": "u1", "dispatch_mode": "new_menu"}}
+    elif cmd == "conv-status":
+        cid = get_arg("--conv-id")
+        gone = cid in st.get("deleted_cids", [])
+        out = {{"ok": True, "code": 0, "conv_found": not gone, "in_progress": False, "needs_attention": False, "sidebar_desc": st.get("renamed", {{}}).get(cid, "stub")}}
+    elif cmd == "continue-conv":
+        cid = get_arg("--conv-id")
+        if cid in st.get("deleted_cids", []):
+            out = {{"ok": False, "code": 13, "conv_found": False, "continued": False, "error": "not found"}}
+        else:
+            st["continued_count"] += 1
+            prompt = get_arg("--prompt")
+            m = re.search(r"\\.gemini-task/([^/\\s]+)/result\\.md", prompt)
+            if m:
+                res_p = Path("{ws_dir}") / ".gemini-task" / m.group(1) / "result.md"
+                res_p.parent.mkdir(parents=True, exist_ok=True)
+                res_p.write_text("状态: ok\\ncontinued\\nDONE\\n", encoding="utf-8")
+            st_path.write_text(json.dumps(st), encoding="utf-8")
+            out = {{"ok": True, "code": 0, "conv_id": cid, "conv_found": True, "continued": True, "mount_dir": "{ws_dir}"}}
+    elif cmd == "rename-conv":
+        cid = get_arg("--conv-id")
+        st.setdefault("renamed", {{}})[cid] = get_arg("--title")
+        st_path.write_text(json.dumps(st), encoding="utf-8")
+        out = {{"ok": True, "code": 0, "conv_id": cid, "renamed": True}}
+    elif cmd == "list-sidebar":
+        items = [
+            {{"id": "sidebar.conversation.c_junk_0", "desc": "初始化后台会话槽位", "busy": False, "needs_attention": False}},
+            {{"id": "sidebar.conversation.c_smoke_0", "desc": "快速系统冒烟测试", "busy": False, "needs_attention": False}},
+            {{"id": "sidebar.conversation.c_bound_1", "desc": "初始化后台复用会话", "busy": False, "needs_attention": False}},
+            {{"id": "sidebar.conversation.c_real_user", "desc": "制作 Helium 视频", "busy": False, "needs_attention": False}},
+        ]
+        items = [x for x in items if x["id"] not in st.get("deleted_cids", [])]
+        out = {{"ok": True, "code": 0, "trusted": True, "gemini_running": True, "gemini_installed": True, "connected_folders": ["{ws_dir}"], "sidebar_ids": [x["id"] for x in items], "sidebar_items": items, "active_user_alias": "u1"}}
+    elif cmd == "delete-conv":
+        cid = get_arg("--conv-id")
+        st.setdefault("deleted_cids", []).append(cid)
+        st_path.write_text(json.dumps(st), encoding="utf-8")
+        out = {{"ok": True, "code": 0, "conv_id": cid, "deleted": True}}
+    else:
+        out = {{"ok": True, "code": 0}}
+print(json.dumps(out))
+""", encoding="utf-8")
+        mock_helper.chmod(0o755)
+
+        e2e_state = rtd_p / "e2e_state"
+        e2e_env = os.environ.copy()
+        e2e_env["GEMINI_APP_RUN_STATE_DIR"] = str(e2e_state)
+        e2e_env["GEMINI_APP_RUN_HELPER_BIN"] = str(mock_helper)
+        cli_script = str(repo_dir / "core" / "gemini-app-run")
+
+        # Fire Task 1 and wait deterministically for p1_flag so p1 is guaranteed first, then fire Task 2 concurrently!
+        p1 = subprocess.Popen(["python3", cli_script, "--dir", str(ws_dir), "--brief", str(brief1), "--session-key", "agy:win-A", "--conv-title", "🔄 并发压测窗口"], env=e2e_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_f0 = time.monotonic()
+        while not p1_flag.exists() and time.monotonic() - wait_f0 < 5.0:
+            time.sleep(0.02)
+        p2 = subprocess.Popen(["python3", cli_script, "--dir", str(ws_dir), "--brief", str(brief2), "--session-key", "agy:win-A", "--conv-title", "🔄 并发压测窗口 | 第二步"], env=e2e_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=20)
+        out2, err2 = p2.communicate(timeout=20)
+        assert p1.returncode == 0 and p2.returncode == 0, (p1.returncode, err1, p2.returncode, err2)
+        mst = json.loads(mock_state_file.read_text(encoding="utf-8"))
+        assert mst["created_count"] == 1 and mst["continued_count"] == 1, f"Expected 1 window created + 1 continued on same window, got {mst}"
+        assert mst["renamed"]["sidebar.conversation.c_bound_1"] == "🔄 并发压测窗口 | 第二步", mst["renamed"]
+
+        # Test clean-junk: must delete c_junk_0 & c_smoke_0, NEVER delete bound c_bound_1 or user chat c_real_user!
+        cj = subprocess.run(["python3", cli_script, "clean-junk", "--repair-titles", "--json"], env=e2e_env, capture_output=True, text=True, check=True)
+        cj_data = json.loads(cj.stdout)
+        del_ids = sorted(x["id"] for x in cj_data["deleted"])
+        assert del_ids == ["sidebar.conversation.c_junk_0", "sidebar.conversation.c_smoke_0"], cj_data
+
+        # Simulate user manually deleting c_bound_1 in Gemini.app -> Task 3 in agy:win-A must self-heal and create c_bound_2!
+        mst = json.loads(mock_state_file.read_text(encoding="utf-8"))
+        mst["deleted_cids"].append("sidebar.conversation.c_bound_1")
+        mock_state_file.write_text(json.dumps(mst), encoding="utf-8")
+        r3 = subprocess.run(["python3", cli_script, "--dir", str(ws_dir), "--brief", str(brief3), "--session-key", "agy:win-A", "--conv-title", "✅ 自愈重建窗口"], env=e2e_env, capture_output=True, text=True)
+        assert r3.returncode == 0, (r3.returncode, r3.stderr)
+        mst2 = json.loads(mock_state_file.read_text(encoding="utf-8"))
+        assert mst2["created_count"] == 2 and mst2["renamed"]["sidebar.conversation.c_bound_2"] == "✅ 自愈重建窗口", mst2
+
+        print("1-TASK-1-SHEET, RETIRED-5 GC, SMART BACKUP POLL & 1:1 SESSION AFFINITY CHAOS TESTS PASSED!")
     finally:
         ga_run.STATE_DIR = orig_state_dir
         ga_run.TASKS_DIR = orig_tasks_dir
@@ -309,10 +495,10 @@ from pathlib import Path
 repo = Path(sys.argv[1])
 # 敏感词红线：本机用户名、特定私有盘符路径、私有工具名、密钥前缀
 patterns = [
-    ("local_username", re.compile(r"kanshan28", re.I)),
-    ("private_volume", re.compile(r"/Volumes/work/antigravity", re.I)),
-    ("private_folder", re.compile(r"前沿ai")),
-    ("private_script", re.compile(r"vault-cli\.mjs")),
+    ("local_username", re.compile("kanshan" + "28", re.I)),
+    ("private_volume", re.compile("/Volumes/" + "work/" + "antigravity", re.I)),
+    ("private_folder", re.compile("前沿" + "ai")),
+    ("private_script", re.compile(r"vault-cli" + r"\.mjs")),
     ("bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9_\-]{16,}")),
     ("github_pat", re.compile(r"\b(ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b")),
 ]

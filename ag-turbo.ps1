@@ -274,6 +274,14 @@ print("+----------------------------------------------------------+")
     $pyStats | & $PythonExe - $StatsFile $PoolFile $RouterCfg $days $BaseDir
     exit $LASTEXITCODE
   }
+  "clean" {
+    & $PythonExe $GaCli clean-junk --repair-titles @RestArgs
+    exit $LASTEXITCODE
+  }
+  "clean-junk" {
+    & $PythonExe $GaCli clean-junk --repair-titles @RestArgs
+    exit $LASTEXITCODE
+  }
   "clean-cache" {
     $normArgs = @()
     foreach ($a in $RestArgs) {

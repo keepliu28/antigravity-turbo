@@ -47,6 +47,9 @@ case "$cmd" in
   doctor)
     exec bash "$DOCTOR_SH" "$@"
     ;;
+  clean|clean-junk)
+    exec python3 "$GA_CLI" clean-junk --repair-titles "$@"
+    ;;
   smoke)
     exec python3 "$SMOKE_PY" --base-dir "$BASE_DIR" "$@"
     ;;
@@ -325,6 +328,7 @@ PY
   ag-turbo update [--live] [--no-smoke]        拉取最新版本、无损重装并自动跑冒烟测试
   ag-turbo check-update [--json]               检测 GitHub 是否有新版本
   ag-turbo stats [--days 7]                    打印双核省流战报卡片（含 Watchdog 漏跑与缓存自愈）
+  ag-turbo clean [--dry-run] [--json]          一键清理 0 任务预热/测试垃圾窗并补回伪装任务真标题
   ag-turbo clean-cache [--dry-run] [--dir <P>] 按最久未动自动清理纯缓存（防 GA 100,000 文件备份弹窗）
   ag-turbo heal [--force-cache] [--unpause]    一键自愈死进程槽位锁、备份超限弹窗与陈旧缓存
   ag-turbo mode [aggressive|balanced|off]      查看/切换自动分流灵敏度（秒生效）

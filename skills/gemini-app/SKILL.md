@@ -44,6 +44,11 @@ To cut Antigravity prompt & return token burn by **>95%**:
 5. **`dispatch` / `followup` / `status`**
    - Fully backwards-compatible synchronous dispatch, conversation follow-up, and status checks (with automatic staggered code-13 retry).
 
-## 4. Seamless Fallback
+## 4. 1:1 Sticky Session Affinity & Real-Time Title Sync (v2.6)
+- **Zero Pre-Warming**: No background `[gapp-pool]` windows are ever spawned on startup, idle, or Hook probes.
+- **1 Antigravity Window ↔ 1 Gemini App Task Window**: The first GA task in an Antigravity conversation creates 1 dedicated Gemini task window on demand and records it in `session_bindings.json`; all subsequent GA tasks in that Antigravity window automatically continue in the same Gemini task window (queuing cleanly if 2 jobs fire concurrently, and self-recreating if manually deleted).
+- **Real-Time Segmented Title Mirroring**: Whenever `conv-cli` updates the Antigravity sidebar title (`🔄/✅ 任务A | 任务B`), the bound Gemini App conversation title automatically mirrors the exact same status icon and stages. Run `ag-turbo clean` anytime to sweep 0-task test stubs and repair historical titles.
+
+## 5. Seamless Fallback
 - Default to the active workspace directory. If an older session hasn't reloaded the `profile` schema yet, include a 1-line `.ga-brain` pointer at the top of `brief_text`.
 - On auto-routing, if GA is offline, unmounted, or returns exit code 10/11/13, silently fall back to Antigravity local execution (including built-in `image-generator`) without interrupting the user.

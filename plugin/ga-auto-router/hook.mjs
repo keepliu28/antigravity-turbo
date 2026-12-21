@@ -534,38 +534,109 @@ function pidAlive(pid) {
   }
 }
 
-export function readPoolSnapshot(poolFile = path.join(resolveStateDir(), "conv_pool.json")) {
+export function readAntigravityConvTitle(convId) {
+  if (!convId || convId === "unknown") return "";
   try {
-    if (!fs.existsSync(poolFile)) {
-      return { exists: false, total: 0, idle: 0, busy: 0, retired: 0, deadBusy: 0, mounts: [] };
-    }
-    const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
-    const convs = (raw && raw.conversations) || {};
+    const pb = path.join(os.homedir(), ".gemini", "antigravity", "annotations", `${convId}.pbtxt`);
+    if (!fs.existsSync(pb)) return "";
+    const raw = fs.readFileSync(pb, "utf8");
+    const m = raw.match(/title:\s*"((?:\\.|[^"\\])*)"/);
+    if (!m) return "";
+    return m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function writeAntigravitySessionBeacon({
+  convId,
+  cwd = "",
+  workspacePaths = [],
+  stateDir = resolveStateDir(),
+} = {}) {
+  if (!convId || convId === "unknown") return;
+  try {
+    const sessDir = path.join(stateDir, "agy_sessions");
+    fs.mkdirSync(sessDir, { recursive: true });
+    const title = readAntigravityConvTitle(convId);
+    const wsList = Array.isArray(workspacePaths) ? workspacePaths.map((x) => String(x || "")).filter(Boolean) : [];
+    const payload = {
+      conv_id: convId,
+      title,
+      cwd: String(cwd || ""),
+      workspace_paths: wsList,
+      ts: Math.round(Date.now() / 10) / 100,
+      iso: new Date().toISOString(),
+    };
+    const safeId = String(convId).replace(/[^A-Za-z0-9._-]/g, "_");
+    const perConvFile = path.join(sessDir, `${safeId}.json`);
+    const tmpPer = path.join(sessDir, `.${safeId}.${process.pid}.tmp`);
+    fs.writeFileSync(tmpPer, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    fs.renameSync(tmpPer, perConvFile);
+
+    const beaconFile = path.join(stateDir, "agy_active_session.json");
+    const tmp = path.join(stateDir, `.agy_active_session.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, beaconFile);
+  } catch {}
+}
+
+function discoverExtraConnectedMounts(stateDir) {
+  const out = new Set();
+  for (const fname of ["connected_mounts.json", "bridge_roots.json", "session_bindings.json"]) {
+    try {
+      const f = path.join(stateDir, fname);
+      if (!fs.existsSync(f)) continue;
+      const obj = JSON.parse(fs.readFileSync(f, "utf8")) || {};
+      for (const m of obj.mounts || obj.roots || []) {
+        if (m) out.add(String(m));
+      }
+      if (obj.bindings && typeof obj.bindings === "object") {
+        for (const b of Object.values(obj.bindings)) {
+          if (b && b.mount_dir) out.add(String(b.mount_dir));
+        }
+      }
+    } catch {}
+  }
+  return [...out];
+}
+
+export function readPoolSnapshot(poolFile = path.join(resolveStateDir(), "conv_pool.json")) {
+  const stateDir = path.dirname(poolFile);
+  try {
+    const mounts = new Set(discoverExtraConnectedMounts(stateDir));
     let idle = 0;
     let busy = 0;
     let retired = 0;
     let deadBusy = 0;
-    const mounts = new Set();
-    for (const entry of Object.values(convs)) {
-      if (!entry || typeof entry !== "object") continue;
-      if (entry.mount_dir) mounts.add(String(entry.mount_dir));
-      if (entry.status === "busy") {
-        if (pidAlive(entry.busy_pid)) {
-          busy += 1;
+    const hasPoolFile = fs.existsSync(poolFile);
+    if (hasPoolFile) {
+      const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
+      const convs = (raw && raw.conversations) || {};
+      for (const entry of Object.values(convs)) {
+        if (!entry || typeof entry !== "object") continue;
+        if (entry.mount_dir) mounts.add(String(entry.mount_dir));
+        if (entry.status === "busy") {
+          if (pidAlive(entry.busy_pid)) {
+            busy += 1;
+          } else {
+            deadBusy += 1;
+            if (Number(entry.turns || 0) >= 1 && !entry.bound_session && entry.owned_by_pool !== false) retired += 1;
+            else idle += 1;
+          }
+        } else if (entry.status === "retired" && !entry.bound_session && entry.owned_by_pool !== false) {
+          retired += 1;
         } else {
-          deadBusy += 1;
-          if (Number(entry.turns || 0) >= 1) retired += 1;
-          else idle += 1;
+          idle += 1;
         }
-      } else if (entry.status === "retired") {
-        retired += 1;
-      } else {
-        idle += 1;
       }
     }
-    // Under 1-Task-1-Blank-Sheet, if a mount is known and fresh sheets are temporarily refilling in background,
-    // dispatch can auto-create a fresh 0-turn sheet rather than falsely blocking as pool_full.
-    const effectiveIdle = idle > 0 ? idle : (mounts.size > 0 && retired > 0 && busy < 3 ? 1 : 0);
+    if (!hasPoolFile && mounts.size === 0) {
+      return { exists: false, total: 0, idle: 0, busy: 0, retired: 0, deadBusy: 0, mounts: [] };
+    }
+    // Lazy Session-Bound Mode: as long as a connected mount is known and <4 concurrent jobs are busy,
+    // Gemini App can create or continue the bound session on demand without pre-warmed blank slots.
+    const effectiveIdle = idle > 0 ? idle : (mounts.size > 0 && busy < 4 ? 1 : 0);
     return {
       exists: true,
       total: effectiveIdle + busy,
@@ -1139,9 +1210,8 @@ export function reconcileTurnOnStop({
     shouldHeal = true;
   } else if (!appRunning) {
     missReason = "app_closed";
-  } else if (!pool || pool.idle <= 0) {
+  } else if (!pool || (pool.idle <= 0 && Number(pool.busy || 0) >= 4)) {
     missReason = "pool_busy";
-    shouldHeal = true;
   }
 
   const canForceContinue =
@@ -1251,6 +1321,12 @@ async function handlePreInvocationEvent(payload, emit) {
   const statePath = artifactDir ? path.join(artifactDir, "scratch", ".ga_router_hook_state.json") : "";
   const stateDir = resolveStateDir();
   const poolFile = path.join(stateDir, "conv_pool.json");
+  writeAntigravitySessionBeacon({
+    convId,
+    cwd: payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : "") || "",
+    workspacePaths: payload.workspacePaths || [],
+    stateDir,
+  });
 
   // Mid-turn Watchdog check on invocationNum === 1 (zero loop: fires at most once per turn)
   if (invNum >= 1) {

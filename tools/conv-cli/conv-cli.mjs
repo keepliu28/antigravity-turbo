@@ -9,10 +9,13 @@
 //   conv-cli dump                                        导出 JSON（id、title、stages、first、run、updated）
 // 需在 Antigravity 终端内运行（依赖 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN）。
 
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const CONFIG_PATH =
   process.env.AG_TURBO_CONV_CONFIG ||
@@ -172,6 +175,97 @@ export function extractConversation(res) {
   return res?.conversation || res || {};
 }
 
+function resolveGaStateDir() {
+  if (process.env.GEMINI_APP_RUN_STATE_DIR) return process.env.GEMINI_APP_RUN_STATE_DIR;
+  return process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), "antigravity-turbo", "state")
+    : "/tmp/gemini-app-run-state";
+}
+
+function findGaCliBin() {
+  const candidates = [
+    process.env.GEMINI_APP_RUN_BIN || "",
+    path.resolve(__dirname, "..", "..", "core", "gemini-app-run"),
+    path.join(os.homedir(), ".local", "share", "antigravity-turbo", "core", "gemini-app-run"),
+    path.join(os.homedir(), ".local", "bin", "gemini-app-run"),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {}
+  }
+  return "";
+}
+
+export function syncGeminiSessionTitleBestEffort(agyConvId, title, options = {}) {
+  if (!agyConvId || !title || process.env.AG_TURBO_NO_GA_TITLE_SYNC === "1") return false;
+  const stateDir = options.stateDir || resolveGaStateDir();
+  const sessionKey = `agy:${agyConvId}`;
+  const nowTs = Math.round(Date.now() / 10) / 100;
+  try {
+    const sessDir = path.join(stateDir, "agy_sessions");
+    fs.mkdirSync(sessDir, { recursive: true });
+    const safeId = String(agyConvId).replace(/[^A-Za-z0-9._-]/g, "_");
+    const perFile = path.join(sessDir, `${safeId}.json`);
+    let prevPer = {};
+    if (fs.existsSync(perFile)) {
+      try {
+        prevPer = JSON.parse(fs.readFileSync(perFile, "utf8")) || {};
+      } catch {}
+    }
+    const nextPer = { ...prevPer, conv_id: agyConvId, title, updated_ts: nowTs, ts: prevPer.ts || nowTs };
+    const tmpPer = path.join(sessDir, `.${safeId}.${process.pid}.tmp`);
+    fs.writeFileSync(tmpPer, JSON.stringify(nextPer, null, 2) + "\n", "utf8");
+    fs.renameSync(tmpPer, perFile);
+
+    const beaconFile = path.join(stateDir, "agy_active_session.json");
+    if (fs.existsSync(beaconFile)) {
+      const beacon = JSON.parse(fs.readFileSync(beaconFile, "utf8")) || {};
+      if (beacon.conv_id === agyConvId && beacon.title !== title) {
+        beacon.title = title;
+        beacon.updated_ts = nowTs;
+        const tmpB = path.join(stateDir, `.agy_active_session.${process.pid}.tmp`);
+        fs.writeFileSync(tmpB, JSON.stringify(beacon, null, 2) + "\n", "utf8");
+        fs.renameSync(tmpB, beaconFile);
+      }
+    }
+  } catch {}
+
+  // Read-only check on session_bindings.json (NEVER write locklessly from conv-cli; locked sync worker owns writes!)
+  let hasBoundConv = false;
+  try {
+    const bindFile = path.join(stateDir, "session_bindings.json");
+    if (fs.existsSync(bindFile)) {
+      const bdata = JSON.parse(fs.readFileSync(bindFile, "utf8")) || {};
+      const bindings = bdata.bindings || {};
+      for (const entry of Object.values(bindings)) {
+        if (entry && entry.session_key === sessionKey && entry.conv_id && entry.synced_title !== title) {
+          hasBoundConv = true;
+          break;
+        }
+      }
+    }
+  } catch {}
+
+  if (!hasBoundConv) return false;
+  if (options.spawnSyncWorker === false) return true;
+  const gaCli = options.gaCli || findGaCliBin();
+  if (!gaCli) return false;
+  try {
+    const pyBin = process.platform === "win32" ? "python" : "python3";
+    const child = spawn(pyBin, [gaCli, "sync-session-title", "--session-key", sessionKey, "--title", title], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function getApiEnv() {
   const { ANTIGRAVITY_LS_ADDRESS: addr, ANTIGRAVITY_CSRF_TOKEN: csrf, ANTIGRAVITY_CONVERSATION_ID: self } = process.env;
   if (!addr || !csrf) {
@@ -243,6 +337,7 @@ async function main() {
     if (!cleanName) throw new Error("Title cannot be empty");
     const title = `${st.icon} ${cleanName}`;
     await callApi("UpdateConversation", { conversationId: id, annotations: { title } });
+    syncGeminiSessionTitleBestEffort(id, title);
     console.log(lang === "en" ? `Updated: ${title}` : `已更新：${title}`);
   }
 

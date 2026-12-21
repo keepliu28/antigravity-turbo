@@ -12,8 +12,11 @@ import {
   evaluateUpdateReminder,
   hasGaDispatchedSince,
   matchMountedDir,
+  readAntigravityConvTitle,
+  readPoolSnapshot,
   reconcileTurnOnStop,
   spawnAutoHealIfNeeded,
+  writeAntigravitySessionBeacon,
 } from "./hook.mjs";
 
 const MOCK_POOL = { exists: true, total: 4, idle: 4, busy: 0, deadBusy: 0, mounts: ["/mock/workspace"] };
@@ -337,6 +340,38 @@ try {
   assert.match(dtExplicitExec, /state=execute/);
   assert.match(dtExplicitExec, /spike\.md/);
   assert.match(dtExplicitExec, /red-team\.md/);
+
+  // 12. Zero-Prewarm Session-Bound Mode: connected_mounts.json keeps auto-router active with 0 idle slots, and Stop never spawns heal when busy === 0
+  const zeroSlotState = fs.mkdtempSync(path.join(os.tmpdir(), "ga-zeroslot-"));
+  try {
+    fs.writeFileSync(
+      path.join(zeroSlotState, "connected_mounts.json"),
+      JSON.stringify({ mounts: ["/mock/workspace"], updated_ts: Date.now() / 1000 }),
+      "utf8",
+    );
+    const snapZero = readPoolSnapshot(path.join(zeroSlotState, "conv_pool.json"));
+    assert.equal(snapZero.exists, true);
+    assert.equal(snapZero.idle, 1, "connected mount with 0 busy jobs must allow lazy on-demand session creation");
+    assert.deepEqual(snapZero.mounts, ["/mock/workspace"]);
+
+    writeAntigravitySessionBeacon({ convId: "conv-zero-1", cwd: CWD, stateDir: zeroSlotState });
+    const beacon = JSON.parse(fs.readFileSync(path.join(zeroSlotState, "agy_active_session.json"), "utf8"));
+    assert.equal(beacon.conv_id, "conv-zero-1");
+    assert.equal(beacon.cwd, CWD);
+    assert.equal(typeof readAntigravityConvTitle("non-existent-conv-id"), "string");
+
+    const stopZeroIdle = reconcileTurnOnStop({
+      activeTrigger: trig,
+      payload: { modelName: "gemini-4-carbon", terminationReason: "NO_TOOL_CALL" },
+      pool: { exists: true, total: 0, idle: 0, busy: 0, mounts: ["/mock/workspace"] },
+      appRunning: true,
+      stateDir: zeroSlotState,
+      nowMs: now + 9000,
+    });
+    assert.equal(stopZeroIdle.shouldHeal, false, "0 idle + 0 busy must NEVER trigger background pre-warm heal");
+  } finally {
+    fs.rmSync(zeroSlotState, { recursive: true, force: true });
+  }
 } finally {
   fs.rmSync(tmpState, { recursive: true, force: true });
 }

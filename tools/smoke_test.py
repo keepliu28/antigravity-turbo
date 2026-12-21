@@ -744,12 +744,35 @@ def check_live_ga_roundtrip(base_dir: Path, target_dir: Path | None) -> dict[str
         encoding="utf-8",
     )
     t0 = time.monotonic()
+    smoke_conv_id = ""
     try:
         res = _run(
-            [sys.executable, str(ga_cli), "--dir", str(work_dir), "--brief", str(brief_path), "--timeout", "3"],
+            [
+                sys.executable,
+                str(ga_cli),
+                "--dir",
+                str(work_dir),
+                "--brief",
+                str(brief_path),
+                "--conv-title",
+                "🧪 AG-Turbo 冒烟自检",
+                "--timeout",
+                "3",
+            ],
             timeout=140,
         )
         elapsed = time.monotonic() - t0
+        # Capture created smoke conversation ID so finally block auto-deletes it from Gemini sidebar
+        st_dir = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
+        if (st_dir / "tasks").is_dir():
+            for tf in sorted((st_dir / "tasks").glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:8]:
+                try:
+                    td = json.loads(tf.read_text(encoding="utf-8"))
+                    if str(brief_path.name) in str(td.get("brief_src") or ""):
+                        smoke_conv_id = str(td.get("conv_id") or "").strip()
+                        break
+                except Exception:
+                    continue
         disk_ok = stamp_path.is_file() and token in stamp_path.read_text(encoding="utf-8", errors="replace")
         if not disk_ok and res.returncode == 0:
             for line in reversed((res.stdout or "").splitlines()):
@@ -792,6 +815,11 @@ def check_live_ga_roundtrip(base_dir: Path, target_dir: Path | None) -> dict[str
     finally:
         stamp_path.unlink(missing_ok=True)
         brief_path.unlink(missing_ok=True)
+        if smoke_conv_id:
+            try:
+                _run([sys.executable, str(ga_cli), "delete-conv", "--conv-id", smoke_conv_id], timeout=20)
+            except Exception:
+                pass
 
 
 def main() -> int:

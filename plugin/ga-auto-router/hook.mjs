@@ -118,6 +118,77 @@ export function buildProactiveRadarNotice({
   return `[PROACTIVE-RADAR·主动异常巡检] 自动嗅探到 ${findings.length} 项运行态隐患：${findings.join("；")}。请勿等用户发现，在推进当前任务时顺手主动体检/修复并在回复中一句点明。`;
 }
 
+function findDeepThinkScript(customSkillDir = "") {
+  const candidates = [
+    customSkillDir ? path.join(customSkillDir, "scripts", "dt.mjs") : "",
+    process.env.DEEP_THINK_SKILL_DIR ? path.join(process.env.DEEP_THINK_SKILL_DIR, "scripts", "dt.mjs") : "",
+    path.join(os.homedir(), ".gemini", "config", "skills", "deep-think", "scripts", "dt.mjs"),
+    path.join(os.homedir(), ".agents", "skills", "deep-think", "scripts", "dt.mjs"),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // ignore
+    }
+  }
+  return "";
+}
+
+export async function buildDeepThinkPreRouteNotice({
+  inputText = "",
+  cwd = process.cwd(),
+  skillDir = "",
+} = {}) {
+  if (process.env.GA_ROUTER_NO_DEEP_THINK === "1") return "";
+  const text = String(inputText || "").trim();
+  if (!text) return "";
+  if (RE_SMALL_TALK_ONLY.test(text) || RE_QUICK_LOCAL_OP.test(text) || RE_META_STATUS.test(text)) return "";
+  if (RE_FORCE_GA.test(text)) return "";
+  // Defer gracefully when another dedicated slash workflow (/xpost, /xvideo, /swarm, /browser, /plan, /compact) is explicitly invoked
+  if (/^(?:\/(?:xpost|xvideo|swarm|teamwork|browser|plan|compact|goal|ga|gemini)\b)/i.test(text)) return "";
+
+  const dtScript = findDeepThinkScript(skillDir);
+  if (!dtScript) return "";
+  const resolvedSkillDir = path.resolve(path.dirname(dtScript), "..");
+
+  try {
+    const dtMod = await import(pathToFileURL(dtScript).href);
+    if (typeof dtMod.runRoute !== "function") return "";
+    const r = dtMod.runRoute(text, {
+      repoDir: cwd || process.cwd(),
+      skillDir: resolvedSkillDir,
+    });
+    if (!r || !r.ok || r.mode === "ignore") return "";
+
+    const absRefs = (r.readRefs || []).map((rel) => path.join(resolvedSkillDir, rel));
+    const refStr = absRefs.join(", ");
+
+    if (r.mode === "M1") {
+      return (
+        `[DEEP-THINK·0ms预路由] mode=M1(Prompt双轨锻造)｜state=explore(物理停手禁改业务代码)｜唯一授权单读: ${refStr}。` +
+        `已省去手工调 dt.mjs route：直接按 align.md 子模式 M1 交付 3 行复述确认 +「版1·即用精炼版 × 版2·破界野心版」（无需再读 SKILL.md 或其他分支）。`
+      );
+    }
+
+    if (r.state === "explore" && !r.explicit && Array.isArray(r.askOptions) && r.askOptions.length >= 2) {
+      const antiTag = r.antiJumpStartTriggered ? "｜已触发防抢跑护栏(混合信号)" : "";
+      return (
+        `[DEEP-THINK·0ms预路由] mode=${r.mode}｜state=explore${antiTag}｜候选分支: ${refStr}。` +
+        `已省去调 dt.mjs route：请先做必要只读实查与几十秒小实验（此时禁预读 references/*.md，禁改业务代码），再用 ask_question 给出这 ${r.askOptions.length} 个无黑话选项：${JSON.stringify(r.askOptions)}；用户点选后再单读对应分支落地。`
+      );
+    }
+
+    const nextHint = Array.isArray(r.nextCommands) && r.nextCommands.length > 0 ? `｜收官门禁: ${r.nextCommands[0]}` : "";
+    return (
+      `[DEEP-THINK·0ms预路由] mode=${r.mode}｜state=${r.state}｜唯一授权单读(<=2份): ${refStr}${nextHint}。` +
+      `已在 Hook 内完成 0ms 意图编译（免再跑 SKILL.md 与 dt.mjs route），请直接读取上述分支执行闭环。`
+    );
+  } catch {
+    return "";
+  }
+}
+
 function parseSemver(ver) {
   const m = String(ver || "")
     .trim()
@@ -856,6 +927,25 @@ export function decideRoute({
     return { route: "A", heavy: false, profile: "", reason: "pool_full", message: "" };
   }
 
+  // Hard Dual-Core Boundary: pure code / refactoring / debugging / shared-project engineering stays in Antigravity (Tier A);
+  // Gemini Desktop (GA) owns audio, video, image, UI/visual design, deep research, content pipelines, search & YouTube.
+  const isGaDomain =
+    imageHit ||
+    mediaHit ||
+    activeYoutubeHit ||
+    activeSearchHit ||
+    contentHit ||
+    profile === "ui" ||
+    profile === "research" ||
+    profile === "xpost" ||
+    profile === "image" ||
+    profile === "media" ||
+    profile === "search" ||
+    profile === "youtube";
+  if (!isGaDomain) {
+    return { route: "A", heavy: false, profile: "", reason: "code_stays_local", message: "" };
+  }
+
   // Tier B (YouTube / Google Search / Media Factory)
   if (activeYoutubeHit && !contentHit && !displayHit) {
     return {
@@ -1154,7 +1244,7 @@ function handleStopEvent(payload, emit) {
   emit(res.output);
 }
 
-function handlePreInvocationEvent(payload, emit) {
+async function handlePreInvocationEvent(payload, emit) {
   const invNum = Number(payload.invocationNum || 0);
   const artifactDir = payload.artifactDirectoryPath || "";
   const convId = payload.conversationId || "unknown";
@@ -1255,6 +1345,11 @@ function handlePreInvocationEvent(payload, emit) {
   }
 
   const updateNotice = RE_SMALL_TALK_ONLY.test(inputText) ? "" : maybeCheckAndBuildUpdateNotice();
+  const targetDir = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : "") || "";
+  const dtPreRouteNotice = await buildDeepThinkPreRouteNotice({
+    inputText,
+    cwd: targetDir || process.cwd(),
+  });
 
   const pool = readPoolSnapshot(poolFile);
   if (pool.deadBusy > 0) {
@@ -1265,20 +1360,20 @@ function handlePreInvocationEvent(payload, emit) {
     });
   }
 
-  if (!pool.exists || pool.total === 0) {
-    if (updateNotice) {
-      emit({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] });
-      return;
+  const matchedMount = pool.exists && pool.total > 0 ? matchMountedDir(targetDir, pool.mounts) : "";
+  if (!pool.exists || pool.total === 0 || !matchedMount) {
+    const localOnlyMsg = [dtPreRouteNotice, updateNotice].filter(Boolean).join("\n");
+    if (statePath) {
+      writeHookState(statePath, {
+        lastStepKey: stepKey,
+        lastUserInput: inputText,
+        route: "A",
+        at: Date.now(),
+        activeTrigger: null,
+      });
     }
-    emit({ injectSteps: [] });
-    return;
-  }
-
-  const targetDir = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : "") || "";
-  const matchedMount = matchMountedDir(targetDir, pool.mounts);
-  if (!matchedMount) {
-    if (updateNotice) {
-      emit({ injectSteps: [{ systemMessage: { systemMessage: updateNotice } }] });
+    if (localOnlyMsg) {
+      emit({ injectSteps: [{ systemMessage: { systemMessage: localOnlyMsg } }] });
       return;
     }
     emit({ injectSteps: [] });
@@ -1301,7 +1396,7 @@ function handlePreInvocationEvent(payload, emit) {
     highContextTokens: cfg.highContextTokens,
   });
 
-  const finalMessage = [decision.message, radarNotice, updateNotice].filter(Boolean).join("\n");
+  const finalMessage = [dtPreRouteNotice, decision.message, radarNotice, updateNotice].filter(Boolean).join("\n");
   if (!finalMessage) {
     if (statePath) {
       writeHookState(statePath, {
@@ -1379,7 +1474,7 @@ function handlePreInvocationEvent(payload, emit) {
   });
 }
 
-function main() {
+async function main() {
   const cliEvent = String(process.argv[2] || "").trim();
   const isStopCli = cliEvent.toLowerCase() === "stop";
   let emitted = false;
@@ -1418,7 +1513,7 @@ function main() {
       handleStopEvent(payload, emitOnce);
       return;
     }
-    handlePreInvocationEvent(payload, emitOnce);
+    await handlePreInvocationEvent(payload, emitOnce);
   } catch {
     emitFallback();
   }

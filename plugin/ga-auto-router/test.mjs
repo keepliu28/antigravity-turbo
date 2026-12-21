@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  buildDeepThinkPreRouteNotice,
   buildProactiveRadarNotice,
   compareSemver,
   decideRoute,
@@ -15,10 +16,10 @@ import {
   spawnAutoHealIfNeeded,
 } from "./hook.mjs";
 
-const MOCK_POOL = { exists: true, total: 4, idle: 4, busy: 0, deadBusy: 0, mounts: ["/Users/demo/workspace"] };
-const CWD = "/Users/demo/workspace/my-app";
+const MOCK_POOL = { exists: true, total: 4, idle: 4, busy: 0, deadBusy: 0, mounts: ["/mock/workspace"] };
+const CWD = "/mock/workspace/my-app";
 
-// 1. Tier A (silent): quick Q&A, bare why, quick local git/shell ops, meta commands, privileged ops, explicit local override
+// 1. Tier A (silent): quick Q&A, bare why, quick local git/shell ops, meta commands, privileged ops, pure code/debug/shared-project engineering, explicit local override
 for (const text of [
   "你好",
   "thanks",
@@ -37,27 +38,30 @@ for (const text of [
   "git push origin main",
   "帮我全仓重构，但你直接做",
   "Refactor the auth module, do it yourself",
+  "帮我全仓排查登录超时原因",
+  "Write unit tests and regression tests for the billing module",
+  "为什么503不通了",
+  "Check these config files for timeout values and ports",
 ]) {
   const res = decideRoute({ inputText: text, cwd: CWD, pool: MOCK_POOL, appRunning: true, contextTokens: 10000 });
   assert.equal(res.route, "A", `Expected A for "${text}", got ${res.route}`);
   assert.equal(res.message, "");
 }
 
-// 2. Tier B (Chinese + English compute-heavy)
+// 2. Tier B (Chinese + English research / creative / GA-domain heavy)
 for (const [text, expectHeavy] of [
-  ["帮我全仓排查登录超时原因", true],
-  ["Write unit tests and regression tests for the billing module", false],
   ["Deep dive competitor research on local AI coding tools", true],
+  ["深度调研海外独立开发者的出海增长案例", true],
 ]) {
   const res = decideRoute({ inputText: text, cwd: CWD, pool: MOCK_POOL, appRunning: true, contextTokens: 12000 });
   assert.equal(res.route, "B", `Expected B for "${text}", got ${res.route}`);
   assert.equal(res.heavy, expectHeavy);
 }
 
-// 3. Tier C (Dual-core parallel: compute + display)
+// 3. Tier C (Dual-core parallel: research/UI + display)
 for (const text of [
   "深度调研这 3 个开源框架并帮我做一个高颜值前端对比看板",
-  "Audit the codebase performance bottlenecks and build an interactive dashboard",
+  "帮我做一套高颜值 UI 交互原型看板并对比 3 个设计方案",
 ]) {
   const res = decideRoute({ inputText: text, cwd: CWD, pool: MOCK_POOL, appRunning: true, contextTokens: 15000 });
   assert.equal(res.route, "C", `Expected C for "${text}", got ${res.route}`);
@@ -74,7 +78,18 @@ assert.equal(
   "FORCE_B",
 );
 
-// 5. High-context dynamic throttle (>60k tokens)
+// 5. High-context dynamic throttle (>60k tokens): GA-domain research offloads, pure code stays in Antigravity
+assert.equal(
+  decideRoute({
+    inputText: "Deep dive competitor research on pricing tiers and docs",
+    cwd: CWD,
+    pool: MOCK_POOL,
+    appRunning: true,
+    contextTokens: 75000,
+    mode: "aggressive",
+  }).route,
+  "B",
+);
 assert.equal(
   decideRoute({
     inputText: "Check these config files for timeout values and ports",
@@ -84,7 +99,7 @@ assert.equal(
     contextTokens: 75000,
     mode: "aggressive",
   }).route,
-  "B",
+  "A",
 );
 
 // 6. Unmounted / Offline / Full pool graceful silent fallback
@@ -94,7 +109,7 @@ assert.equal(
   decideRoute({
     inputText: "Refactor everything",
     cwd: CWD,
-    pool: { exists: true, total: 4, idle: 0, busy: 4, mounts: ["/Users/demo/workspace"] },
+    pool: { exists: true, total: 4, idle: 0, busy: 4, mounts: ["/mock/workspace"] },
     appRunning: true,
   }).route,
   "A",
@@ -115,10 +130,6 @@ assert.equal(xpostRes.profile, "xpost");
 
 const pptRes = decideRoute({ inputText: "帮我做一份产品发布 PPT 幻灯片", cwd: CWD, pool: MOCK_POOL, appRunning: true });
 assert.equal(pptRes.route, "C");
-
-const shortDiagRes = decideRoute({ inputText: "为什么503不通了", cwd: CWD, pool: MOCK_POOL, appRunning: true });
-assert.equal(shortDiagRes.route, "B");
-assert.equal(shortDiagRes.profile, "audit");
 
 const shortPriceRes = decideRoute({ inputText: "最低价com域名", cwd: CWD, pool: MOCK_POOL, appRunning: true });
 assert.equal(shortPriceRes.route, "B");
@@ -291,6 +302,41 @@ try {
   assert.match(radar1, /失败2次/);
   const radar2 = buildProactiveRadarNotice({ stateDir: tmpState, nowMs: now + 5000, appRunning: false });
   assert.equal(radar2, "", "radar must respect 2h cooldown for identical signature");
+
+  // 11. Zero-latency Deep-Think PreInvocation inline router (works even when GA is offline or unmounted!)
+  const dtIgnore = await buildDeepThinkPreRouteNotice({ inputText: "git status", cwd: "/tmp/unmounted" });
+  assert.equal(dtIgnore, "", "trivial command must stay silent");
+  const dtXpostDefer = await buildDeepThinkPreRouteNotice({ inputText: "/xpost 写篇推文", cwd: "/tmp/unmounted" });
+  assert.equal(dtXpostDefer, "", "explicit /xpost must defer cleanly without collision");
+  const dtForceGaDefer = await buildDeepThinkPreRouteNotice({
+    inputText: "丢给 GA 后台跑一下思路卡死破界调研",
+    cwd: "/tmp/unmounted",
+  });
+  assert.equal(dtForceGaDefer, "", "explicit FORCE_B GA offload must never inject conflicting explore stop");
+  const dtM1 = await buildDeepThinkPreRouteNotice({
+    inputText: "先别改代码，帮我把这段大白话打磨成高水平 Prompt：自动归档发票",
+    cwd: "/tmp/unmounted",
+  });
+  assert.match(dtM1, /\[DEEP-THINK·0ms预路由\]/);
+  assert.match(dtM1, /mode=M1/);
+  assert.match(dtM1, /align\.md/);
+
+  const dtMixed = await buildDeepThinkPreRouteNotice({
+    inputText: "我还没想好要不要换架构，你先看看怎么弄，当然也可以提前做好",
+    cwd: "/tmp/unmounted",
+  });
+  assert.match(dtMixed, /state=explore/);
+  assert.match(dtMixed, /防抢跑护栏/);
+  assert.match(dtMixed, /ask_question/);
+
+  const dtExplicitExec = await buildDeepThinkPreRouteNotice({
+    inputText: "/deep-think M3 用原生流程做一套并发状态机",
+    cwd: "/tmp/unmounted",
+  });
+  assert.match(dtExplicitExec, /mode=M3/);
+  assert.match(dtExplicitExec, /state=execute/);
+  assert.match(dtExplicitExec, /spike\.md/);
+  assert.match(dtExplicitExec, /red-team\.md/);
 } finally {
   fs.rmSync(tmpState, { recursive: true, force: true });
 }
